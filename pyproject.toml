@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chemdb"
+version = "0.1.0"
+description = "Curate, clean and merge compound property data (starting with solid-electrolyte ionic conductivities)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "ChemDB contributors" }]
+keywords = ["materials", "chemistry", "data-cleaning", "solid-electrolyte", "ionic-conductivity", "dataset"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+dependencies = ["pandas>=2.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4", "ruff>=0.5"]
+
+[project.scripts]
+chemdb = "chemdb.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Phenol1145/ChemDB"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/chemdb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["network: tests that download upstream data (deselect with -m 'not network')"]
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

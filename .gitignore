@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Data: raw downloads and build outputs are never committed.
+# Upstream licences differ (e.g. the Liverpool Ionics Dataset has no explicit
+# licence), so rebuild locally with `chemdb build`.
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

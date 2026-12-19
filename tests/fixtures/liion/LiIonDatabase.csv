@@ -1,0 +1,10 @@
+﻿ID,composition,source,temperature,target,log_target,family,ChemicalFamily
+1,Li1.3Al0.3Ti1.7(PO4)3,10.1000/test.2,25,7.0E-04,-3.15,NASICON,Oxides
+2,Li1.3Al0.3Ti1.7(PO4)3,10.1000/test.9,27,5.0E-06,-5.30,NASICON,Oxides
+3, Li0.33 La0.55 Ti O3,10.1000/test.4,300,1.0E-02,-2.0,Perovskite,Oxides
+4,0.75Li2S*0.25P2S5,10.1000/test.5,25,3.0E-04,-3.52,Glass,Sulfides
+5,0.75Li2S*0.25P2S5,10.1000/test.5,25,3.0E-04,-3.52,Glass,Sulfides
+6,Li2FeTi(PO4)3,,22,1.0E-04,-4.0,NASICON,Oxides
+7,Li7La3Zr2O12,10.1000/test.6,25,0,,Garnet,Oxides
+8,Li3YCl6,10.1000/test.7,25,abc,,Halide,Halides
+9,Li6PS5Cl,10.1000/test.8,-300,1.0E-03,-3.0,Argyrodite,Sulfides

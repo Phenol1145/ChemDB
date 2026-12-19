@@ -1,0 +1,9 @@
+{
+  "formula_col": "composition",
+  "value_col": "Ea",
+  "property": "activation_energy",
+  "unit_col": "Ea unit",
+  "id_col": "sample",
+  "doi_col": "ref",
+  "mobile_ion": "Li"
+}
