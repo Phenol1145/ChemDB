@@ -154,7 +154,7 @@ ruff check src tests
 - ✅ OBELiX、Liverpool Ionics 接入；跨来源共识与冲突检测
 - ✅ `chemdb ingest`：用 JSON 映射清洗自有 CSV
 - ✅ 结构层规范设计：千万级多源 DFT + 实验分数占据 CIF 数据源审计、Parquet/CSR 统一占据表与跨库校准去重规程（见 [crystal-sources.md](docs/crystal-sources.md)、[crystal-structure-schema.md](docs/crystal-structure-schema.md)、[crystal-cleaning-pipeline.md](docs/crystal-cleaning-pipeline.md)）
-- 🚧 结构层实现：CIF / 多源 DFT 清洗管线、与 ICSD / Materials Project 对齐、`structures.parquet` 与 `export_csr_v4.pt` 构建器
+- 🚧 `v0.2.0` 晶体与无序结构层施工（见施工树 Epic [#1](https://github.com/Phenol1145/ChemDB/issues/1) · [Milestone v0.2.0](https://github.com/Phenol1145/ChemDB/milestone/1)）：`chemdb crystal build / ingest-cif` 一键清洗校准工具链 + `CC-BY-4.0 / CC0` 预清洗开放晶体主库发布包（`structures.parquet` & `export_csr_v4.pt`）
 - 🚧 Laskowski 2023（EES）SI 数据接入
 - 🚧 DDSE / DigBat、PEDatamine（聚合物电解质）
 - 🚧 Na⁺ / Mg²⁺ 等多价离子体系；活化能、电化学窗口等性质
