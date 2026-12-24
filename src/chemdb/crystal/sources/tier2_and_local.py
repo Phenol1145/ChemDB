@@ -548,7 +548,7 @@ def fetch_cod_inorganic_sample(
     raw_dir: Path,
     max_records: int = COD_DEFAULT_MAX_RECORDS,
     query_params: dict[str, str] | None = None,
-    timeout: float = 30.0,
+    timeout: float = 90.0,
     query_url: str | None = None,
     *,
     base_urls: tuple[str, ...] = COD_BASE_URLS,
@@ -663,7 +663,7 @@ def _cod_custom_fetcher(target_dir: Path, force: bool, timeout: float) -> list[P
         return [dest]
     env_max = os.environ.get("CHEMDB_COD_MAX_RECORDS", "").strip()
     max_records = int(env_max) if env_max else COD_DEFAULT_MAX_RECORDS
-    return [fetch_cod_inorganic_sample(target_dir, max_records=max_records, timeout=timeout)]
+    return [fetch_cod_inorganic_sample(target_dir, max_records=max_records, timeout=max(timeout, 90.0))]
 
 
 def iter_cod_records(raw_dir: Path) -> Iterator[RawCrystalInput]:

@@ -470,6 +470,9 @@ def _pymatgen_vca_match(
     ltol: float,
     stol: float,
     angle_tol: float,
+    nig_rec_a: StandardizedCrystal | None = None,
+    nig_rec_b: StandardizedCrystal | None = None,
+    has_precomputed_niggli: bool = False,
 ) -> bool:
     """Fallback unimodular/supercell matcher using ``pymatgen`` with VCA cluster tags + mapping verification."""
     na = rec_a.num_sites_prim
@@ -510,11 +513,16 @@ def _pymatgen_vca_match(
     species_a = [_get_dummy_species(comp_id[i]) for i in range(na)]
     species_b = [_get_dummy_species(comp_id[na + j]) for j in range(nb)]
 
-    # Reduce lattices directly via C spglib and bypass StructureMatcher._get_reduced_istructure,
-    # whose global @lru_cache hashes SiteOrderedIStructure solely by DummySpecies composition
-    # (causing O(N^2) Structure.__eq__ hash-collision chains across identical-stoichiometry calls).
-    lat_nig_a, coords_nig_a, _ = _fast_niggli_cell(rec_a.gram_6, rec_a.frac_coords)
-    lat_nig_b, coords_nig_b, _ = _fast_niggli_cell(rec_b.gram_6, rec_b.frac_coords)
+    # Reuse precomputed Niggli-reduced lattices when available instead of calling spglib.niggli_reduce per pair,
+    # and bypass StructureMatcher._get_reduced_istructure whose global @lru_cache collides on DummySpecies.
+    if has_precomputed_niggli:
+        eff_a = rec_a if nig_rec_a is None else nig_rec_a
+        eff_b = rec_b if nig_rec_b is None else nig_rec_b
+        lat_nig_a, coords_nig_a = _lattice_from_gram6(eff_a.gram_6), eff_a.frac_coords
+        lat_nig_b, coords_nig_b = _lattice_from_gram6(eff_b.gram_6), eff_b.frac_coords
+    else:
+        lat_nig_a, coords_nig_a, _ = _fast_niggli_cell(rec_a.gram_6, rec_a.frac_coords)
+        lat_nig_b, coords_nig_b, _ = _fast_niggli_cell(rec_b.gram_6, rec_b.frac_coords)
 
     s_a = Structure(
         Lattice(lat_nig_a),
@@ -758,6 +766,29 @@ def _structures_match_vca_core(
             if _fast_direct_permuted_match(eff_a, eff_b, compat, ltol=ltol, stol=stol, angle_tol=angle_tol):
                 return True
 
+    if na != nb:
+        # Supercell matching is only possible when max(na, nb) is an integer multiple of min(na, nb),
+        # and volume-per-atom scaled supercell Niggli dimensions stay within physical ltol bounds.
+        n_small, n_large = (na, nb) if na < nb else (nb, na)
+        if n_large % n_small != 0:
+            return False
+        fu_ratio = n_large // n_small
+        if fu_ratio > 8:
+            return False
+        if not has_precomputed_niggli:
+            nig_a = _niggli_invariants_for_record(rec_a)
+            nig_b = _niggli_invariants_for_record(rec_b)
+            nig_rec_a = _niggli_reduce_record(rec_a)
+            nig_rec_b = _niggli_reduce_record(rec_b)
+        if nig_a is not None and nig_b is not None:
+            la_s, lb_s = (nig_a[0], nig_b[0]) if na < nb else (nig_b[0], nig_a[0])
+            vol_scale = float(fu_ratio) ** (1.0 / 3.0)
+            # Undo V/N=1 normalization so both lattices share identical per-atom density scale:
+            if lb_s[0] * vol_scale < la_s[0] / (1.0 + 2.0 * ltol):
+                return False
+            if lb_s[2] * vol_scale > la_s[2] * float(fu_ratio) * (1.0 + 2.0 * ltol):
+                return False
+
     # Build full (na + nb) x (na + nb) pairwise occupancy compatibility matrix for pymatgen fallback
     all_occs = list(rec_a.site_species_occ) + list(rec_b.site_species_occ)
     n_tot = na + nb
@@ -781,6 +812,9 @@ def _structures_match_vca_core(
         ltol=ltol,
         stol=stol,
         angle_tol=angle_tol,
+        nig_rec_a=nig_rec_a,
+        nig_rec_b=nig_rec_b,
+        has_precomputed_niggli=has_precomputed_niggli,
     )
 
 

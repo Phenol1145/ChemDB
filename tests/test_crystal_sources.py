@@ -909,6 +909,7 @@ def test_critical2_gnome_materialid_column_by_id_zip_and_formula_fallback(tmp_pa
     assert src.files[1] == RemoteFile(
         url="https://storage.googleapis.com/gdm_materials_discovery/gnome_data/by_id.zip",
         filename="by_id.zip",
+        sha256="2020b4a5012c526184be1e3771b69a658d9ab8359fb721fdfbcbc722cbaba397",
     )
 
     raw_dir = tmp_path / "gnome_real"
@@ -955,6 +956,7 @@ def test_critical3_jarvis_38521619_and_fetch_waf_and_zero_byte_guards(
         RemoteFile(
             url="https://ndownloader.figshare.com/files/38521619",
             filename="jdft_3d-12-12-2022.json.zip",
+            sha256="d4c64660e9e1fa45c82bd8868a96ec10162195eed69636445972c05550d8d0d6",
         ),
     )
 

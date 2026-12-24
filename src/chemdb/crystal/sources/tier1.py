@@ -319,6 +319,12 @@ ALEXANDRIA_PBE_BASE_URL = "https://alexandria.icams.rub.de/data/pbe/2023.12.29"
 ALEXANDRIA_PBESOL_SHARD_URL = "https://alexandria.icams.rub.de/data/pbesol/alexandria_ps_000.json.bz2"
 ALEXANDRIA_MAX_PBE_SHARDS = 45
 ALEXANDRIA_DEFAULT_PBE_SHARDS = 3
+ALEXANDRIA_KNOWN_SHA256: dict[str, str] = {
+    "alexandria_000.json.bz2": "b0aa98ca5cc2e4b9b8cacff3b21bf4e60edfb58857f8e217f152df7b9ff1f0a7",
+    "alexandria_001.json.bz2": "3518572e4834e62e503da622e7504d75d12835ad8e97f6ea8f16ee5d7a1590ce",
+    "alexandria_002.json.bz2": "1dcb6e21c1bf65ac9dec195b5bf3f71741d4f457ddfe64924683cd3aa33c3025",
+    "alexandria_ps_000.json.bz2": "21f9070c55281ffda11a7aa0be4483ac301a4eeb38a0aa4accadf4574ae4d8cb",
+}
 
 
 def get_alexandria_shard_files(
@@ -338,6 +344,7 @@ def get_alexandria_shard_files(
         RemoteFile(
             url=f"{ALEXANDRIA_PBE_BASE_URL}/alexandria_{idx:03d}.json.bz2",
             filename=f"alexandria_{idx:03d}.json.bz2",
+            sha256=ALEXANDRIA_KNOWN_SHA256.get(f"alexandria_{idx:03d}.json.bz2"),
         )
         for idx in range(n_pbe)
     ]
@@ -346,6 +353,7 @@ def get_alexandria_shard_files(
             RemoteFile(
                 url=ALEXANDRIA_PBESOL_SHARD_URL,
                 filename="alexandria_ps_000.json.bz2",
+                sha256=ALEXANDRIA_KNOWN_SHA256["alexandria_ps_000.json.bz2"],
             )
         )
     return tuple(shards)
@@ -1223,10 +1231,12 @@ MP2020_SOURCE = CrystalSource(
         RemoteFile(
             url="https://ndownloader.figshare.com/files/40344436",
             filename="2023-02-07-mp-computed-structure-entries.json.gz",
+            sha256="553d6272f049a8f4ec26e503b89751e2616dd3af53d086545f6ea00f317a361f",
         ),
         RemoteFile(
             url="https://ndownloader.figshare.com/files/49083124",
             filename="2023-01-10-mp-energies.csv.gz",
+            sha256="046814c1c556e0e5c9531df00650c56cb197b2c01ba22695a46efcfb4876a4a8",
         ),
     ),
     iter_records=iter_mp2020_records,
@@ -1262,14 +1272,16 @@ GNOME_SOURCE = CrystalSource(
         RemoteFile(
             url="https://storage.googleapis.com/gdm_materials_discovery/gnome_data/stable_materials_summary.csv",
             filename="stable_materials_summary.csv",
+            sha256="c37bffb9dd6c51d38d259a2d340ecf796194729f656d474828512390db1ff0c9",
         ),
         RemoteFile(
             url="https://storage.googleapis.com/gdm_materials_discovery/gnome_data/by_id.zip",
             filename="by_id.zip",
+            sha256="2020b4a5012c526184be1e3771b69a658d9ab8359fb721fdfbcbc722cbaba397",
         ),
     ),
     iter_records=iter_gnome_records,
-    notes="Streams 381k CIFs from by_id.zip (or by_reduced_formula.zip) joined with stable_materials_summary.csv.",
+    notes="Streams 554k CIFs from by_id.zip (or by_reduced_formula.zip) joined with stable_materials_summary.csv.",
 )
 
 WBM_SOURCE = CrystalSource(
@@ -1286,10 +1298,12 @@ WBM_SOURCE = CrystalSource(
         RemoteFile(
             url="https://ndownloader.figshare.com/files/40344463",
             filename="2022-10-19-wbm-computed-structure-entries.json.bz2",
+            sha256="478f676e07c877109b638c2588a1dabf71f8872109a0d132fc99ad4d7bf351a6",
         ),
         RemoteFile(
             url="https://ndownloader.figshare.com/files/44225498",
             filename="2023-12-13-wbm-summary.csv.gz",
+            sha256="ff19e59d74115de9762fbc868c9f35900ae099c18f23e9c89d10589af1418225",
         ),
     ),
     iter_records=iter_wbm_records,
@@ -1310,6 +1324,7 @@ JARVIS_DFT_SOURCE = CrystalSource(
         RemoteFile(
             url="https://ndownloader.figshare.com/files/38521619",
             filename="jdft_3d-12-12-2022.json.zip",
+            sha256="d4c64660e9e1fa45c82bd8868a96ec10162195eed69636445972c05550d8d0d6",
         ),
     ),
     iter_records=iter_jarvis_dft_records,

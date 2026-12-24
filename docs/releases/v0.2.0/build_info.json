@@ -1,0 +1,190 @@
+{
+  "built_at": "2026-12-24T14:20:33+00:00",
+  "chemdb_version": "0.2.0",
+  "csr_stats": {
+    "filtered_dedup": 0,
+    "filtered_max_e_hull": 82346,
+    "filtered_max_sites": 26063,
+    "filtered_tier3": 0,
+    "num_crystals": 1341543,
+    "num_input_records": 1449952,
+    "num_occupancies": 21175464,
+    "num_sites": 21173723
+  },
+  "hull_stats": {
+    "high_hull_negative_anchor": 345666,
+    "hull_exceeds_1eV": 82859,
+    "n_shifted_elements": 56,
+    "tier1_equilibrium": 1021027,
+    "tier1_high_hull_anchor": 428525,
+    "tier2_exp_disordered": 391
+  },
+  "public_release": true,
+  "python": "3.13.18",
+  "raw_counts_by_source": {
+    "alexandria": 400000,
+    "cod": 555,
+    "gnome": 554054,
+    "jarvis_dft": 75993,
+    "mc3d": 33142,
+    "mp2020": 154718,
+    "wbm": 256963
+  },
+  "rows": {
+    "consensus_polymorphs": 1284726,
+    "raw_total": 1475425,
+    "rejects": 25473,
+    "structures": 1449952
+  },
+  "sources": [
+    {
+      "citation": "Jain et al., APL Mater. 1, 011002 (2013); Kingsbury et al., PRM 6, 043801 (2022)",
+      "doi": "10.1063/1.4812323",
+      "files": [
+        {
+          "filename": "2023-01-10-mp-energies.csv.gz",
+          "sha256": "046814c1c556e0e5c9531df00650c56cb197b2c01ba22695a46efcfb4876a4a8",
+          "size_bytes": 6802152
+        },
+        {
+          "filename": "2023-02-07-mp-computed-structure-entries.json.gz",
+          "sha256": "553d6272f049a8f4ec26e503b89751e2616dd3af53d086545f6ea00f317a361f",
+          "size_bytes": 179351659
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "name": "mp2020",
+      "raw_records": 154718,
+      "redistributable": true,
+      "tier": "tier1_equilibrium",
+      "upstream_version": "mp-2023.02.07-mp2020"
+    },
+    {
+      "citation": "Schmidt et al., Adv. Mater. 35, 2210788 (2023); Sci. Data 9, 64 (2022)",
+      "doi": "10.1002/adma.202210788",
+      "files": [
+        {
+          "filename": "alexandria_000.json.bz2",
+          "sha256": "b0aa98ca5cc2e4b9b8cacff3b21bf4e60edfb58857f8e217f152df7b9ff1f0a7",
+          "size_bytes": 59741636
+        },
+        {
+          "filename": "alexandria_001.json.bz2",
+          "sha256": "3518572e4834e62e503da622e7504d75d12835ad8e97f6ea8f16ee5d7a1590ce",
+          "size_bytes": 43652853
+        },
+        {
+          "filename": "alexandria_002.json.bz2",
+          "sha256": "1dcb6e21c1bf65ac9dec195b5bf3f71741d4f457ddfe64924683cd3aa33c3025",
+          "size_bytes": 46365446
+        },
+        {
+          "filename": "alexandria_ps_000.json.bz2",
+          "sha256": "21f9070c55281ffda11a7aa0be4483ac301a4eeb38a0aa4accadf4574ae4d8cb",
+          "size_bytes": 41844364
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "name": "alexandria",
+      "raw_records": 400000,
+      "redistributable": true,
+      "tier": "tier1_equilibrium",
+      "upstream_version": "alexandria-2023.12.29-pbe-pbesol-scan"
+    },
+    {
+      "citation": "Merchant et al., Nature 624, 80-85 (2023)",
+      "doi": "10.1038/s41586-023-06735-9",
+      "files": [
+        {
+          "filename": "by_id.zip",
+          "sha256": "2020b4a5012c526184be1e3771b69a658d9ab8359fb721fdfbcbc722cbaba397",
+          "size_bytes": 455074116
+        },
+        {
+          "filename": "stable_materials_summary.csv",
+          "sha256": "c37bffb9dd6c51d38d259a2d340ecf796194729f656d474828512390db1ff0c9",
+          "size_bytes": 151452777
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "name": "gnome",
+      "raw_records": 554054,
+      "redistributable": true,
+      "tier": "tier1_equilibrium",
+      "upstream_version": "gnome-2023.11"
+    },
+    {
+      "citation": "Wang, Botti & Marques, npj Comput. Mater. 7, 12 (2021)",
+      "doi": "10.1038/s41524-020-00481-6",
+      "files": [
+        {
+          "filename": "2022-10-19-wbm-computed-structure-entries.json.bz2",
+          "sha256": "478f676e07c877109b638c2588a1dabf71f8872109a0d132fc99ad4d7bf351a6",
+          "size_bytes": 68904653
+        },
+        {
+          "filename": "2023-12-13-wbm-summary.csv.gz",
+          "sha256": "ff19e59d74115de9762fbc868c9f35900ae099c18f23e9c89d10589af1418225",
+          "size_bytes": 12745632
+        }
+      ],
+      "license": "Academic-Open (Matbench-Discovery)",
+      "name": "wbm",
+      "raw_records": 256963,
+      "redistributable": true,
+      "tier": "tier1_equilibrium",
+      "upstream_version": "wbm-2022.10.19"
+    },
+    {
+      "citation": "Choudhary et al., npj Comput. Mater. 6, 173 (2020)",
+      "doi": "10.1038/s41524-020-00440-1",
+      "files": [
+        {
+          "filename": "jdft_3d-12-12-2022.json.zip",
+          "sha256": "d4c64660e9e1fa45c82bd8868a96ec10162195eed69636445972c05550d8d0d6",
+          "size_bytes": 40811489
+        }
+      ],
+      "license": "CC0-1.0",
+      "name": "jarvis_dft",
+      "raw_records": 75993,
+      "redistributable": true,
+      "tier": "tier1_equilibrium",
+      "upstream_version": "jdft_3d-2023"
+    },
+    {
+      "citation": "Huber et al., Materials Cloud Archive 2022.38 (2022)",
+      "doi": "10.24435/materialscloud:rw-t0",
+      "files": [
+        {
+          "filename": "mc3d_optimade.jsonl.gz",
+          "sha256": "0d7067686d911f56ab7bf401845133f1ff14f00cab486471667d3fcbc7bc5983",
+          "size_bytes": 21598903
+        }
+      ],
+      "license": "CC-BY-4.0",
+      "name": "mc3d",
+      "raw_records": 33142,
+      "redistributable": true,
+      "tier": "tier1_equilibrium",
+      "upstream_version": "mc3d-pbesol-v2"
+    },
+    {
+      "citation": "Grazulis et al., Nucleic Acids Res. 40, D420-D427 (2012); J. Appl. Cryst. 42, 726-729 (2009)",
+      "doi": "10.1093/nar/gkr900",
+      "files": [
+        {
+          "filename": "cod_inorganic.zip",
+          "sha256": "7d981c596997deaf7d711b2bf7f18afd0fafc313ea5c1545894114cd3a3e03a5",
+          "size_bytes": 15352247
+        }
+      ],
+      "license": "CC0-1.0",
+      "name": "cod",
+      "raw_records": 555,
+      "redistributable": true,
+      "tier": "tier2_exp_disordered",
+      "upstream_version": "cod-cc0-2026"
+    }
+  ]
+}
