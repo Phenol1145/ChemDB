@@ -141,19 +141,23 @@ ruff check src tests
 
 | 文档 | 内容 |
 |---|---|
-| [docs/schema.md](docs/schema.md) | 输出文件与字段定义、支持的性质 |
-| [docs/cleaning-rules.md](docs/cleaning-rules.md) | 硬规则、软标记、化学式规范化、共识与冲突 |
+| [docs/schema.md](docs/schema.md) | 化合物性质长表输出文件与字段定义、支持的性质 |
+| [docs/cleaning-rules.md](docs/cleaning-rules.md) | 性质测量硬规则、软标记、化学式规范化、共识与冲突 |
 | [docs/adding-a-source.md](docs/adding-a-source.md) | 用 JSON 映射清洗自有 CSV；注册新数据源 |
+| [docs/crystal-sources.md](docs/crystal-sources.md) | 千万级无机晶体与实验无序结构（Tier 1–3）数据源全景及许可证审计 |
+| [docs/crystal-structure-schema.md](docs/crystal-structure-schema.md) | 晶体结构层规范：有序/统计无序统一占据表（Parquet）与零拷贝 CSR 归档 |
+| [docs/crystal-cleaning-pipeline.md](docs/crystal-cleaning-pipeline.md) | 跨库晶体硬校验、`MP2020` 化学势校准、两阶段 3D 拓扑去重与防泄漏切分 |
 
 ## Roadmap
 
 - ✅ 统一长表规范、化学式和数值解析、单位换算
 - ✅ OBELiX、Liverpool Ionics 接入；跨来源共识与冲突检测
 - ✅ `chemdb ingest`：用 JSON 映射清洗自有 CSV
+- ✅ 结构层规范设计：千万级多源 DFT + 实验分数占据 CIF 数据源审计、Parquet/CSR 统一占据表与跨库校准去重规程（见 [crystal-sources.md](docs/crystal-sources.md)、[crystal-structure-schema.md](docs/crystal-structure-schema.md)、[crystal-cleaning-pipeline.md](docs/crystal-cleaning-pipeline.md)）
+- 🚧 结构层实现：CIF / 多源 DFT 清洗管线、与 ICSD / Materials Project 对齐、`structures.parquet` 与 `export_csr_v4.pt` 构建器
 - 🚧 Laskowski 2023（EES）SI 数据接入
 - 🚧 DDSE / DigBat、PEDatamine（聚合物电解质）
 - 🚧 Na⁺ / Mg²⁺ 等多价离子体系；活化能、电化学窗口等性质
-- 🚧 结构层：CIF 管理、与 ICSD / Materials Project 对齐、Parquet 输出
 
 已知限制：`formula_key` 按原子分数保留 4 位小数，极接近的掺杂组成可能被合并；温度桶对室温以外的测量按 1 K 取整。
 
