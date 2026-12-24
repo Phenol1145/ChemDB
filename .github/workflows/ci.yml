@@ -17,25 +17,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install
-        run: python -m pip install -e ".[dev]"
+      - name: Install (CPU torch + crystal deps)
+        run: |
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
+          python -m pip install -e ".[dev,crystal]"
       - name: Lint
         run: ruff check src tests
       - name: Unit tests (offline)
         run: pytest -m "not network"
 
   upstream:
-    # Verifies pinned upstream files still download and match their sha256.
+    # Verifies pinned upstream property files still download and match their sha256.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install -e ".[dev]"
+      - run: |
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
+          python -m pip install -e ".[dev,crystal]"
       - name: Network tests
         run: pytest -m network
-      - name: Full build
+      - name: Full property build
         run: chemdb build --out-dir build-output
       - uses: actions/upload-artifact@v4
         with:
