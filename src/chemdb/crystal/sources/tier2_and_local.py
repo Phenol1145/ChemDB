@@ -5,12 +5,16 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import sqlite3
 import tarfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +37,19 @@ from chemdb.crystal.sources.base import (
 from chemdb.crystal.types import RawCrystalInput
 
 COD_UPSTREAM_VERSION = "cod-cc0-2026"
+COD_BASE_URLS: tuple[str, ...] = (
+    "http://www.crystallography.net/cod",
+    "https://www.crystallography.net/cod",
+)
 COD_QUERY_DEFAULT_URL = "https://www.crystallography.net/cod/result.php"
 COD_OPTIMADE_DEFAULT_URL = "https://www.crystallography.net/cod/optimade/v1/structures"
+COD_DEFAULT_MAX_RECORDS = 10_000
+COD_INORGANIC_SUBSET_QUERIES: tuple[dict[str, str], ...] = (
+    # (1) All carbon-free inorganics (preserves H-containing hydrides, hydroxides, hydrates, solid electrolytes!)
+    {"format": "urls", "notel1": "C", "strictmin": "1", "strictmax": "8"},
+    # (2) All H-free carbon-containing inorganics (carbides, carbonates, oxycarbides like TiC0.85, WC, CaCO3, Li2CO3)
+    {"format": "urls", "el1": "C", "notel1": "H", "strictmin": "1", "strictmax": "6"},
+)
 
 
 def _is_poscar_filename(name: str) -> bool:
@@ -484,39 +499,159 @@ def _iter_generic_csv_stream(
 # ---------------------------------------------------------------------------
 
 
+def _fetch_bytes_with_retries(
+    candidate_urls: list[str],
+    *,
+    timeout: float,
+    max_retries: int = 2,
+    retry_backoff: float = 0.05,
+    skip_on_404: bool = False,
+) -> bytes | None:
+    """Fetch raw bytes trying ``candidate_urls`` across up to ``max_retries`` transient retries."""
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        for url in candidate_urls:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "chemdb/0.2"})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                last_err = exc
+                if exc.code == 404 and skip_on_404:
+                    return None
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_err = exc
+        if attempt < max_retries and retry_backoff > 0:
+            time.sleep(retry_backoff * (attempt + 1))
+
+    if skip_on_404:
+        return None
+    if last_err is not None:
+        raise last_err
+    return None
+
+
+def _candidate_cif_urls(cif_url: str, base_urls: tuple[str, ...]) -> list[str]:
+    urls = [cif_url]
+    parsed = urllib.parse.urlparse(cif_url)
+    path_suffix = parsed.path
+    if "/cod/" in path_suffix:
+        rel = path_suffix.split("/cod/", 1)[1].lstrip("/")
+        for base in base_urls:
+            alt = f"{base.rstrip('/')}/{rel}"
+            if alt not in urls:
+                urls.append(alt)
+    return urls
+
+
 def fetch_cod_inorganic_sample(
     raw_dir: Path,
-    max_records: int = 5000,
+    max_records: int = COD_DEFAULT_MAX_RECORDS,
     query_params: dict[str, str] | None = None,
-    timeout: float = 120.0,
-    query_url: str = COD_QUERY_DEFAULT_URL,
+    timeout: float = 30.0,
+    query_url: str | None = None,
+    *,
+    base_urls: tuple[str, ...] = COD_BASE_URLS,
+    max_workers: int = 16,
+    max_retries: int = 2,
 ) -> Path:
-    """Query COD public ``result.php?format=urls`` for inorganic/disordered CIFs and pack into ``cod_inorganic.zip``."""
+    """Query COD ``result.php?format=urls`` for inorganic/disordered CIFs and pack into ``cod_inorganic.zip``."""
     raw_dir.mkdir(parents=True, exist_ok=True)
     dest = raw_dir / "cod_inorganic.zip"
     tmp = dest.with_suffix(".zip.part")
 
-    params = {"format": "urls", "strictmax": "8", "notel1": "H"}
-    if query_params:
-        params.update(query_params)
-    full_query_url = f"{query_url}?{urllib.parse.urlencode(params)}"
+    query_endpoints = (
+        [query_url]
+        if query_url is not None
+        else [f"{base.rstrip('/')}/result.php" for base in base_urls]
+    )
+    queries: tuple[dict[str, str], ...] = (
+        ({"format": "urls", **query_params},) if query_params is not None else COD_INORGANIC_SUBSET_QUERIES
+    )
 
-    req = urllib.request.Request(full_query_url, headers={"User-Agent": "chemdb/0.2"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        url_lines = [
-            line.strip()
-            for line in resp.read().decode("utf-8", errors="replace").splitlines()
-            if line.strip().endswith(".cif")
-        ]
+    per_query_lists: list[list[tuple[str, str]]] = []
+    for q_params in queries:
+        encoded = urllib.parse.urlencode(q_params)
+        q_candidates = [f"{ep}?{encoded}" for ep in query_endpoints]
+        raw_body = _fetch_bytes_with_retries(
+            q_candidates,
+            timeout=timeout,
+            max_retries=max_retries,
+            skip_on_404=False,
+        )
+        text_body = (raw_body or b"").decode("utf-8", errors="replace")
+        entries: list[tuple[str, str]] = []
+        for line in text_body.splitlines():
+            u = line.strip()
+            if not u.lower().endswith(".cif"):
+                continue
+            cod_stem = Path(urllib.parse.urlparse(u).path).stem.strip()
+            if cod_stem:
+                entries.append((cod_stem, u))
+        per_query_lists.append(entries)
 
-    selected_urls = url_lines[:max_records]
-    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for cif_url in selected_urls:
-            cod_stem = Path(urllib.parse.urlparse(cif_url).path).stem
-            cif_req = urllib.request.Request(cif_url, headers={"User-Agent": "chemdb/0.2"})
-            with urllib.request.urlopen(cif_req, timeout=timeout) as cif_resp:  # noqa: S310
-                cif_bytes = cif_resp.read()
-            zf.writestr(f"{cod_stem}.cif", cif_bytes)
+    # Deduplicate CIF IDs while ensuring both H-containing C-free inorganics and carbides/carbonates are represented
+    selected: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    if len(per_query_lists) == 2 and max_records > 1:
+        carbide_quota = min(len(per_query_lists[1]), max(1, max_records // 5))
+        primary_quota = max_records - carbide_quota
+        for cod_id, u in per_query_lists[0]:
+            if len(selected) >= primary_quota:
+                break
+            if cod_id not in seen_ids:
+                seen_ids.add(cod_id)
+                selected.append((cod_id, u))
+        for cod_id, u in per_query_lists[1]:
+            if len(selected) >= max_records:
+                break
+            if cod_id not in seen_ids:
+                seen_ids.add(cod_id)
+                selected.append((cod_id, u))
+        # Top up remaining slots from either list if quotas under-filled due to duplicates
+        for q_list in per_query_lists:
+            for cod_id, u in q_list:
+                if len(selected) >= max_records:
+                    break
+                if cod_id not in seen_ids:
+                    seen_ids.add(cod_id)
+                    selected.append((cod_id, u))
+    else:
+        for q_list in per_query_lists:
+            for cod_id, u in q_list:
+                if len(selected) >= max_records:
+                    break
+                if cod_id not in seen_ids:
+                    seen_ids.add(cod_id)
+                    selected.append((cod_id, u))
+
+    def _download_cif(item: tuple[str, str]) -> tuple[str, bytes] | None:
+        cod_stem, cif_url = item
+        candidates = _candidate_cif_urls(cif_url, base_urls)
+        data = _fetch_bytes_with_retries(
+            candidates,
+            timeout=timeout,
+            max_retries=max_retries,
+            skip_on_404=True,
+        )
+        if not data:
+            return None
+        return cod_stem, data
+
+    workers = max(1, min(max_workers, len(selected) or 1))
+    try:
+        with (
+            ThreadPoolExecutor(max_workers=workers) as pool,
+            zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf,
+        ):
+            for result in pool.map(_download_cif, selected):
+                if result is None:
+                    continue
+                cod_stem, cif_bytes = result
+                zf.writestr(f"{cod_stem}.cif", cif_bytes)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
     tmp.replace(dest)
     return dest
@@ -526,7 +661,9 @@ def _cod_custom_fetcher(target_dir: Path, force: bool, timeout: float) -> list[P
     dest = target_dir / "cod_inorganic.zip"
     if not force and dest.exists():
         return [dest]
-    return [fetch_cod_inorganic_sample(target_dir, timeout=timeout)]
+    env_max = os.environ.get("CHEMDB_COD_MAX_RECORDS", "").strip()
+    max_records = int(env_max) if env_max else COD_DEFAULT_MAX_RECORDS
+    return [fetch_cod_inorganic_sample(target_dir, max_records=max_records, timeout=timeout)]
 
 
 def iter_cod_records(raw_dir: Path) -> Iterator[RawCrystalInput]:

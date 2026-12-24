@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import scipy.optimize
 import scipy.sparse
+import scipy.sparse.linalg
 
 from chemdb.crystal.types import StandardizedCrystal
 
@@ -216,8 +217,16 @@ def _fit_active_huber(
     if reg_scale > 0.0:
         reg_eye = scipy.sparse.eye(n_active, format="csr", dtype=np.float64) * reg_scale
         jac_mat = scipy.sparse.vstack([design, reg_eye], format="csr")
+        lsqr_rhs = np.concatenate([-offsets, reg_scale * prior_vec])
     else:
         jac_mat = design
+        lsqr_rhs = -offsets
+
+    # Sparse ridge least-squares warm-start places x0 inside the quadratic basin even when
+    # deep semicore e_tot_ref potentials (~ -3750 eV/atom) have no pure-element prior (prior=0).
+    x0_warm = scipy.sparse.linalg.lsqr(jac_mat, lsqr_rhs)[0]
+    if not np.all(np.isfinite(x0_warm)):
+        x0_warm = prior_vec.copy()
 
     def residuals(theta: np.ndarray) -> np.ndarray:
         data_res = design @ theta + offsets
@@ -232,7 +241,7 @@ def _fit_active_huber(
 
     sol = scipy.optimize.least_squares(
         residuals,
-        x0=prior_vec.copy(),
+        x0=x0_warm,
         jac=jacobian,
         method="trf",
         loss="huber",
@@ -333,19 +342,15 @@ def fit_mp2020_calibration(
             energy_mode = "e_tot_ref"
 
         base_priors: dict[int, float] = {}
-        for rec in ch_recs:
-            comp = extract_elemental_fractions(rec)
-            for z in comp:
-                base_priors.setdefault(z, 0.0)
-            if energy_mode == "e_tot_ref" and len(comp) == 1 and rec.e_tot_raw_eV_per_atom is not None:
-                z_only = next(iter(comp))
-                prev = base_priors.get(z_only, 0.0)
-                if z_only not in base_priors or prev == 0.0 or rec.e_tot_raw_eV_per_atom < prev:
-                    base_priors[z_only] = float(rec.e_tot_raw_eV_per_atom)
-
-        # Refine pure-element minimum e_tot_raw without 0.0 sentinel ambiguity
-        if energy_mode == "e_tot_ref":
-            pure_mins: dict[int, float] = {}
+        pure_mins: dict[int, float] = {}
+        if energy_mode == "e_form_shift":
+            for rec in ch_recs:
+                comp = extract_elemental_fractions(rec)
+                for z in comp:
+                    base_priors.setdefault(z, 0.0)
+        else:
+            # Mode B (e_tot_ref): only populate base_priors for elements with pure-element references!
+            # Never assign 0.0 to unanchored elements (deep semicore pseudopotentials are ~ -3750 eV/atom).
             for rec in ch_recs:
                 if rec.e_tot_raw_eV_per_atom is None:
                     continue
@@ -355,8 +360,7 @@ def fit_mp2020_calibration(
                     val = float(rec.e_tot_raw_eV_per_atom)
                     if z_only not in pure_mins or val < pure_mins[z_only]:
                         pure_mins[z_only] = val
-            for z, min_val in pure_mins.items():
-                base_priors[z] = min_val
+            base_priors = dict(pure_mins)
 
         # Extract ordered anchor pairs against mp2020
         raw_pairs: list[tuple[str, str, dict[int, float], float, float]] = []
@@ -404,6 +408,9 @@ def fit_mp2020_calibration(
             val_mae_meV = float(np.mean(val_errs) * 1000.0)
 
         full_elem, full_u = _fit_active_huber(anchors, base_priors, huber_delta=huber_delta, prior_reg=prior_reg)
+        if energy_mode == "e_tot_ref":
+            active_elems = {z for comp, _, _ in anchors for z in comp}
+            full_elem = {z: val for z, val in full_elem.items() if (z in active_elems) or (z in pure_mins)}
         full_mae_meV: float | None = None
         if n_anchors > 0:
             full_errs = [
@@ -513,12 +520,25 @@ def apply_mp2020_calibration(
             continue
 
         comp = extract_elemental_fractions(rec)
-        rec.e_form_mp2020_cal_eV_per_atom = _predict_energy(
+        if ch_cal.energy_mode == "e_tot_ref" and any(
+            z not in ch_cal.element_params for z, c_z in comp.items() if c_z > 0.0
+        ):
+            rec.e_form_mp2020_cal_eV_per_atom = None
+            ch_entry["n_skipped"] = int(ch_entry["n_skipped"]) + 1  # type: ignore[arg-type]
+            continue
+
+        pred_e = _predict_energy(
             comp,
             float(raw_val),
             ch_cal.element_params,
             ch_cal.hubbard_u_shifts,
         )
+        if ch_cal.energy_mode == "e_tot_ref" and (not math.isfinite(pred_e) or abs(pred_e) > 25.0):
+            rec.e_form_mp2020_cal_eV_per_atom = None
+            ch_entry["n_skipped"] = int(ch_entry["n_skipped"]) + 1  # type: ignore[arg-type]
+            continue
+
+        rec.e_form_mp2020_cal_eV_per_atom = pred_e
         ch_entry["n_calibrated"] = int(ch_entry["n_calibrated"]) + 1  # type: ignore[arg-type]
 
     return stats

@@ -15,8 +15,9 @@ from chemdb.crystal.io_parquet import (
     read_rejects_csv,
     read_structures_parquet,
 )
-from chemdb.crystal.pipeline import build_crystal_corpus
+from chemdb.crystal.pipeline import build_crystal_corpus, clean_raw_crystal_stream
 from chemdb.crystal.schema import LicenseRedistributionError
+from chemdb.crystal.types import RawCrystalInput, make_record_id
 
 SRTIO3_CIF = """data_SrTiO3
 _cell_length_a 3.905
@@ -321,3 +322,91 @@ def test_cli_crystal_commands_and_local_ingest_merge_license_gate(tmp_path: Path
     )
     info = json.loads((open_out / "build_info.json").read_text(encoding="utf-8"))
     assert info["chemdb_version"] == "0.2.0"
+
+
+def test_clean_raw_crystal_stream_workers_parity_and_primary_record_id() -> None:
+    """Critical #5 & Minor #11: workers=2 (chunk_size=2) matches workers=1 and logs primary_record_id."""
+    # Permute atom row order & wrap coordinates of SrTiO3 to create a distinct CIF payload with identical canonical cell
+    srtio3_permuted_cif = """data_SrTiO3_permuted
+_cell_length_a 3.905
+_cell_length_b 3.905
+_cell_length_c 3.905
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+O  0.0 0.5 0.5 1.0
+O  0.5 0.0 0.5 1.0
+O  0.5 0.5 0.0 1.0
+Ti 0.5 0.5 0.5 1.0
+Sr 1.0 0.0 1.0 1.0
+"""
+
+    def _mk_raw(
+        rec_id: str,
+        cif: str,
+        *,
+        e_form: float | None = -3.45,
+        lic: str = "CC-BY-4.0",
+        formula_raw: str = "",
+    ) -> RawCrystalInput:
+        return RawCrystalInput(
+            source="mp2020",
+            source_record_id=rec_id,
+            upstream_commit_or_version="v2026",
+            sha256="b" * 64,
+            license=lic,
+            redistributable=True,
+            method="dft",
+            functional="PBE",
+            format="cif",
+            payload=cif,
+            formula_raw=formula_raw,
+            e_tot_raw_eV_per_atom=-7.5,
+            e_form_raw_eV_per_atom=e_form,
+        )
+
+    records = [
+        _mk_raw("mp-1", SRTIO3_CIF, e_form=-3.4500, formula_raw="SrTiO3"),
+        _mk_raw("mp-2", BATIO3_CIF, e_form=-3.4200, formula_raw="BaTiO3"),
+        _mk_raw("mp-bad-coll", COLLISION_CIF, e_form=-1.0, formula_raw="TiO"),
+        _mk_raw("mp-1", BATIO3_CIF, e_form=-2.0000, formula_raw="BaTiO3"),  # duplicate source_record_id across chunk!
+        _mk_raw("mp-1-geom-dup", srtio3_permuted_cif, e_form=-3.4500, formula_raw="SrTiO3"),  # canonical geom+E dup!
+        _mk_raw("mp-unlic", SRTIO3_CIF, e_form=-3.1, lic="unknown"),
+        _mk_raw("mp-3", VACANCY_TIC_CIF, e_form=-1.25),
+    ]
+
+    acc_1, rej_1, cnt_1 = clean_raw_crystal_stream((r for r in records), workers=1, chunk_size=2)
+    acc_2, rej_2, cnt_2 = clean_raw_crystal_stream((r for r in records), workers=2, chunk_size=2)
+
+    assert cnt_1 == len(records)
+    assert cnt_2 == cnt_1
+    assert acc_2 == acc_1
+    assert rej_2 == rej_1
+
+    primary_mp1 = make_record_id("mp2020", "mp-1")
+    dup_rejects = [r for r in rej_2 if r.reject_code == "exact_upstream_duplicate"]
+    assert len(dup_rejects) == 2
+    for dr in dup_rejects:
+        assert f"primary_record_id={primary_mp1}" in dr.detail
+
+    # Also verify lazy generator streaming respects max_records without consuming the entire upstream iterator
+    yielded = 0
+
+    def _counting_gen():
+        nonlocal yielded
+        for r in records:
+            yielded += 1
+            yield r
+
+    acc_lim, rej_lim, cnt_lim = clean_raw_crystal_stream(_counting_gen(), workers=2, chunk_size=2, max_records=3)
+    assert cnt_lim == 3
+    assert yielded == 3
+    assert len(acc_lim) + len(rej_lim) == 3
+

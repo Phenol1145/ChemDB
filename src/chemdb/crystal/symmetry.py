@@ -345,6 +345,11 @@ def _snap_torus_coord(x: float) -> float:
     return v
 
 
+def _has_duplicate_rotations(rots: np.ndarray) -> bool:
+    n_ops = int(rots.shape[0])
+    return len({rots[g].tobytes() for g in range(n_ops)}) < n_ops
+
+
 def standardize_crystal_symmetry(parsed: ParsedCrystal) -> dict[str, Any]:
     """Occupancy-aware ``spglib`` primitive cell standardization, Reynolds SPD(3) & torus Wyckoff projection."""
     sig_to_pg_id, hm_to_sg, sg_pg_order = _get_symmetry_lookup_tables()
@@ -390,10 +395,27 @@ def standardize_crystal_symmetry(parsed: ParsedCrystal) -> dict[str, Any]:
         c_vt = np.asarray(c_vt, dtype=np.int32)
         if not _stoich_preserved(virt_types, c_vt):
             continue
-        ds_try = spglib.get_symmetry_dataset((c_lat, c_frac, c_vt), symprec=sp, angle_tolerance=ang)
+        # Query the already-idealized primitive candidate at tight tolerance so wide symprec=1e-2
+        # cannot spuriously match a centered supergroup on a 2x non-primitive cell.
+        ds_try = spglib.get_symmetry_dataset((c_lat, c_frac, c_vt), symprec=1e-4, angle_tolerance=-1.0)
         if ds_try is None:
-            ds_try = spglib.get_symmetry_dataset((c_lat, c_frac, c_vt), symprec=1e-3, angle_tolerance=-1.0)
-        if ds_try is not None:
+            ds_try = spglib.get_symmetry_dataset((c_lat, c_frac, c_vt), symprec=sp, angle_tolerance=ang)
+        if ds_try is not None and _has_duplicate_rotations(np.asarray(ds_try.rotations, dtype=np.int64)):
+            cand_re = spglib.standardize_cell(
+                (c_lat, c_frac, c_vt),
+                to_primitive=True,
+                no_idealize=False,
+                symprec=1e-3,
+            )
+            if cand_re is not None:
+                r_lat = np.asarray(cand_re[0], dtype=np.float64)
+                r_frac = np.asarray(cand_re[1], dtype=np.float64) % 1.0
+                r_vt = np.asarray(cand_re[2], dtype=np.int32)
+                if _stoich_preserved(virt_types, r_vt):
+                    ds_re = spglib.get_symmetry_dataset((r_lat, r_frac, r_vt), symprec=1e-4, angle_tolerance=-1.0)
+                    if ds_re is not None:
+                        c_lat, c_frac, c_vt, ds_try = r_lat, r_frac, r_vt, ds_re
+        if ds_try is not None and not _has_duplicate_rotations(np.asarray(ds_try.rotations, dtype=np.int64)):
             prim_lat, prim_frac, prim_vtypes, ds_prim = c_lat, c_frac, c_vt, ds_try
             break
 

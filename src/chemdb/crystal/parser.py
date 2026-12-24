@@ -20,7 +20,7 @@ from chemdb.crystal.types import (
 from chemdb.formula import formula_key as make_formula_key
 from chemdb.formula import reduced_formula
 
-_CIF_TOKEN_RE = re.compile(r"'[^']*'|\"[^\"]*\"|\S+")
+_CIF_TOKEN_RE = re.compile(r"'(?:[^']|'(?!\s|$))*'(?=\s|$)|\"(?:[^\"]|\"(?!\s|$))*\"(?=\s|$)|\S+")
 _DOI_EXTRACT_RE = re.compile(r"(10\.\d{4,9}/[^\s\"'<>]+)", re.IGNORECASE)
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _TYPE_SYMBOL_RE = re.compile(
@@ -263,15 +263,24 @@ def _tokenize_cif(cif_str: str) -> tuple[dict[str, str], list[tuple[list[str], l
             tokens.append("'" + "\n".join(block_lines) + "'")
             i += 1
             continue
-        # Strip comments outside quotes
+        # Strip comments outside quotes (respecting CIF 1.1 whitespace-delimited quote boundaries)
         in_sq = False
         in_dq = False
         cut = len(raw_ln)
+        ln_len = len(raw_ln)
         for idx, ch in enumerate(raw_ln):
             if ch == "'" and not in_dq:
-                in_sq = not in_sq
+                if not in_sq:
+                    if idx == 0 or raw_ln[idx - 1].isspace():
+                        in_sq = True
+                elif idx + 1 == ln_len or raw_ln[idx + 1].isspace():
+                    in_sq = False
             elif ch == '"' and not in_sq:
-                in_dq = not in_dq
+                if not in_dq:
+                    if idx == 0 or raw_ln[idx - 1].isspace():
+                        in_dq = True
+                elif idx + 1 == ln_len or raw_ln[idx + 1].isspace():
+                    in_dq = False
             elif ch == "#" and not in_sq and not in_dq:
                 cut = idx
                 break
@@ -898,7 +907,8 @@ def parse_raw_crystal(raw: RawCrystalInput) -> ParsedCrystal:
                     f"negative occupancy {occ:.6f} for Z={z} on input row {r_idx}",
                 )
 
-    # Expand asymmetric-unit sites under symmetry loop (deduplicating self-orbit images within 1e-3 A)
+    # Expand asymmetric-unit sites under symmetry loop (deduplicating intra-row self-orbit images
+    # within 2e-2 A and snapping 3-4dp rounded special positions via wrapped torus mean)
     expanded_sites: list[tuple[np.ndarray, np.ndarray, dict[int, float]]] = []
     has_sym_expansion = len(symops) > 1
     for f_in, sp_dict in raw_rows:
@@ -909,23 +919,34 @@ def parse_raw_crystal(raw: RawCrystalInput) -> ParsedCrystal:
             expanded_sites.append((f_wrapped, (f_wrapped @ u_inv) % 1.0, dict(clean_sp)))
             continue
 
-        orbit_orig: list[np.ndarray] = []
+        orbit_anchors: list[np.ndarray] = []
+        orbit_deltas: list[list[np.ndarray]] = []
+        orbit_means: list[np.ndarray] = []
         orbit_niggli: list[np.ndarray] = []
         for rot, tr in symops:
             f_img = (rot @ f_in + tr) % 1.0
             f_img = np.where(f_img >= 1.0 - 1e-15, 0.0, f_img)
             f_nig = (f_img @ u_inv) % 1.0
             if orbit_niggli:
-                min_d, _ = _min_pbc_dist_to_set(f_nig, orbit_niggli, niggli_lat)
-                if min_d <= 1e-3:
+                min_d, hit_idx = _min_pbc_dist_to_set(f_nig, orbit_niggli, niggli_lat)
+                if min_d <= 2e-2:
+                    anchor = orbit_anchors[hit_idx]
+                    d_wrap = (f_img - anchor) - np.round(f_img - anchor)
+                    orbit_deltas[hit_idx].append(d_wrap)
+                    f_mean = (anchor + np.mean(orbit_deltas[hit_idx], axis=0)) % 1.0
+                    f_mean = np.where(f_mean >= 1.0 - 1e-15, 0.0, f_mean)
+                    orbit_means[hit_idx] = f_mean
+                    orbit_niggli[hit_idx] = (f_mean @ u_inv) % 1.0
                     continue
-            orbit_orig.append(f_img)
+            orbit_anchors.append(f_img)
+            orbit_deltas.append([np.zeros((3,), dtype=np.float64)])
+            orbit_means.append(f_img)
             orbit_niggli.append(f_nig)
 
-        for f_img, f_nig in zip(orbit_orig, orbit_niggli, strict=True):
-            expanded_sites.append((f_img, f_nig, dict(clean_sp)))
+        for f_mean, f_nig in zip(orbit_means, orbit_niggli, strict=True):
+            expanded_sites.append((f_mean, f_nig, dict(clean_sp)))
 
-    # Co-incident split-site PBC merge across distinct sites within 1e-4 A
+    # Co-incident split-site PBC merge across distinct _atom_site rows within 1e-3 A
     merged_fracs: list[np.ndarray] = []
     merged_niggli: list[np.ndarray] = []
     merged_species: list[dict[int, float]] = []
@@ -934,7 +955,7 @@ def parse_raw_crystal(raw: RawCrystalInput) -> ParsedCrystal:
     for f_orig, f_nig, sp_dict in expanded_sites:
         if merged_niggli:
             min_d, m_idx = _min_pbc_dist_to_set(f_nig, merged_niggli, niggli_lat)
-            if min_d <= 1e-4:
+            if min_d <= 1e-3:
                 split_merged = True
                 target = merged_species[m_idx]
                 for z, occ in sp_dict.items():

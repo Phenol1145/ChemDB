@@ -6,8 +6,11 @@ import csv
 import gzip
 import io
 import json
+import os
 import re
 import tarfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Iterator
@@ -44,6 +47,7 @@ MC3D_UPSTREAM_VERSION = "mc3d-pbesol-v2"
 MC3D_OPTIMADE_DEFAULT_URL = "https://optimade.materialscloud.org/main/mc3d-pbesol-v2/v1/structures"
 
 _WBM_STEP_RE = re.compile(r"^wbm[-_](?:step[-_])?([1-5])\b", re.IGNORECASE)
+_MP_ENTRY_SUFFIX_RE = re.compile(r"-(?:GGA(?:\+U)?|r2SCAN).*$", re.IGNORECASE)
 
 
 def _is_json_file(path: Path) -> bool:
@@ -83,16 +87,18 @@ def _unwrap_cse_dict(outer_key: str | None, raw_obj: Any) -> tuple[str, dict[str
                 pass
 
     data = cse.get("data") if isinstance(cse.get("data"), dict) else {}
+    non_numeric_outer = outer_key if (outer_key and not outer_key.isdigit()) else None
     rec_id = str(
-        outer_key
+        non_numeric_outer
         or data.get("mat_id")
         or data.get("material_id")
-        or cse.get("entry_id")
         or cse.get("material_id")
+        or raw_obj.get("material_id")
+        or cse.get("entry_id")
         or cse.get("mat_id")
         or cse.get("id")
-        or raw_obj.get("material_id")
         or raw_obj.get("entry_id")
+        or outer_key
         or ""
     ).strip()
     return rec_id, cse, raw_obj
@@ -169,6 +175,7 @@ def _detect_mp_functional(rec_id: str, cse: dict[str, Any]) -> str:
         str(x)
         for x in (
             rec_id,
+            cse.get("entry_id", ""),
             cse.get("functional", ""),
             params.get("run_type", ""),
             data.get("run_type", ""),
@@ -197,7 +204,11 @@ def iter_mp2020_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                 structure = cse.get("structure") or wrapper.get("structure")
                 n_atoms = count_pmg_atoms(structure)
 
-                csv_e_pa, csv_e_form, csv_gap = energies_map.get(rec_id, (None, None, None))
+                base_id = _MP_ENTRY_SUFFIX_RE.sub("", rec_id)
+                csv_e_pa, csv_e_form, csv_gap = energies_map.get(
+                    rec_id,
+                    energies_map.get(base_id, (None, None, None)),
+                )
                 raw_energy = opt_float(cse.get("energy"))
                 if raw_energy is not None and n_atoms > 0.0:
                     e_tot_pa: float | None = raw_energy / n_atoms
@@ -267,7 +278,11 @@ def iter_mp2020_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
             if cif_text is None:
                 continue
             mid = (row.get("material_id") or row.get("id") or fallback_tag).strip()
-            csv_e_pa, csv_e_form, csv_gap = energies_map.get(mid, (None, None, None))
+            base_mid = _MP_ENTRY_SUFFIX_RE.sub("", mid)
+            csv_e_pa, csv_e_form, csv_gap = energies_map.get(
+                mid,
+                energies_map.get(base_mid, (None, None, None)),
+            )
             e_tot_pa = first_float(row.get("energy_per_atom"), csv_e_pa)
             e_form = first_float(
                 row.get("formation_energy_per_atom"),
@@ -299,6 +314,41 @@ def iter_mp2020_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
 # ---------------------------------------------------------------------------
 # 2. Alexandria (CC-BY-4.0, strictly separating PBE / PBEsol / SCAN)
 # ---------------------------------------------------------------------------
+
+ALEXANDRIA_PBE_BASE_URL = "https://alexandria.icams.rub.de/data/pbe/2023.12.29"
+ALEXANDRIA_PBESOL_SHARD_URL = "https://alexandria.icams.rub.de/data/pbesol/alexandria_ps_000.json.bz2"
+ALEXANDRIA_MAX_PBE_SHARDS = 45
+ALEXANDRIA_DEFAULT_PBE_SHARDS = 3
+
+
+def get_alexandria_shard_files(
+    num_pbe_shards: int | None = None,
+    *,
+    include_pbesol: bool = True,
+) -> tuple[RemoteFile, ...]:
+    """Return Bochum ICAMS Alexandria ``.json.bz2`` shard descriptors (up to 45 PBE shards + PBEsol shard)."""
+    if num_pbe_shards is None:
+        env_raw = os.environ.get("CHEMDB_ALEXANDRIA_PBE_SHARDS", "").strip()
+        n_pbe = int(env_raw) if env_raw else ALEXANDRIA_DEFAULT_PBE_SHARDS
+    else:
+        n_pbe = int(num_pbe_shards)
+    n_pbe = max(0, min(n_pbe, ALEXANDRIA_MAX_PBE_SHARDS))
+
+    shards: list[RemoteFile] = [
+        RemoteFile(
+            url=f"{ALEXANDRIA_PBE_BASE_URL}/alexandria_{idx:03d}.json.bz2",
+            filename=f"alexandria_{idx:03d}.json.bz2",
+        )
+        for idx in range(n_pbe)
+    ]
+    if include_pbesol:
+        shards.append(
+            RemoteFile(
+                url=ALEXANDRIA_PBESOL_SHARD_URL,
+                filename="alexandria_ps_000.json.bz2",
+            )
+        )
+    return tuple(shards)
 
 
 def _detect_alexandria_functional(filename: str, cse: dict[str, Any]) -> str:
@@ -415,7 +465,11 @@ def iter_alexandria_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                 format="cif",
                 payload=cif_text,
                 formula_raw=(
-                    row.get("pretty_formula") or row.get("formula") or row.get("chemical_system") or ""
+                    row.get("pretty_formula")
+                    or row.get("formula")
+                    or row.get("reduced_formula")
+                    or row.get("chemical_system")
+                    or ""
                 ).strip(),
                 temperature_K=0.0,
                 pressure_GPa=0.0,
@@ -435,9 +489,12 @@ def iter_alexandria_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
 # ---------------------------------------------------------------------------
 
 
-def _load_gnome_summary(raw_dir: Path) -> dict[str, dict[str, Any]]:
-    """Load GNoME ``stable_materials_summary.csv`` indexed by lowercased ``Material Id``."""
-    summary: dict[str, dict[str, Any]] = {}
+def _load_gnome_summary(raw_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Load GNoME ``stable_materials_summary.csv`` indexed by ``MaterialId`` and unique ``Reduced Formula``."""
+    by_id: dict[str, dict[str, Any]] = {}
+    formula_candidates: dict[str, dict[str, Any]] = {}
+    formula_counts: dict[str, int] = {}
+
     for p in sorted(raw_dir.iterdir()):
         if not p.is_file() or not _is_csv_file(p):
             continue
@@ -446,11 +503,19 @@ def _load_gnome_summary(raw_dir: Path) -> dict[str, dict[str, Any]]:
             reader = csv.DictReader(fh)
             if not reader.fieldnames:
                 continue
-            has_mat_id = any(col.strip().lower() in ("material id", "material_id", "id") for col in reader.fieldnames)
-            if not has_mat_id or ("cif" in [c.strip().lower() for c in reader.fieldnames] and "summary" not in p.name):
+            norm_cols = [col.strip().lower() for col in reader.fieldnames]
+            has_mat_id = any(col in ("materialid", "material id", "material_id", "id") for col in norm_cols)
+            if not has_mat_id or ("cif" in norm_cols and "summary" not in p.name.lower()):
                 continue
             for row in reader:
-                mid = (row.get("Material Id") or row.get("material_id") or row.get("id") or "").strip()
+                mid = (
+                    row.get("MaterialId")
+                    or row.get("Material Id")
+                    or row.get("material_id")
+                    or row.get("materialid")
+                    or row.get("id")
+                    or ""
+                ).strip()
                 if not mid:
                     continue
                 nsites = first_float(row.get("NSites"), row.get("nsites"), row.get("num_sites"))
@@ -458,11 +523,13 @@ def _load_gnome_summary(raw_dir: Path) -> dict[str, dict[str, Any]]:
                 e_pa = first_float(row.get("Corrected Energy Per Atom"), row.get("energy_per_atom"))
                 if e_pa is None and corr_e is not None and nsites is not None and nsites > 0.0:
                     e_pa = corr_e / nsites
-                summary[mid.lower()] = {
+                reduced_formula = (row.get("Reduced Formula") or row.get("reduced_formula") or "").strip()
+                formula_raw = (
+                    reduced_formula or row.get("Composition") or row.get("pretty_formula") or ""
+                ).strip()
+                entry = {
                     "material_id": mid,
-                    "formula_raw": (
-                        row.get("Reduced Formula") or row.get("Composition") or row.get("pretty_formula") or ""
-                    ).strip(),
+                    "formula_raw": formula_raw,
                     "e_tot_pa": e_pa,
                     "corr_e_total": corr_e,
                     "e_form_pa": first_float(
@@ -471,21 +538,42 @@ def _load_gnome_summary(raw_dir: Path) -> dict[str, dict[str, Any]]:
                     ),
                     "band_gap": first_float(row.get("Bandgap"), row.get("band_gap")),
                 }
-    return summary
+                by_id[mid.lower()] = entry
+                if reduced_formula:
+                    rf_key = reduced_formula.lower()
+                    formula_counts[rf_key] = formula_counts.get(rf_key, 0) + 1
+                    formula_candidates[rf_key] = entry
+
+    by_unique_formula = {
+        rf_key: entry for rf_key, entry in formula_candidates.items() if formula_counts.get(rf_key) == 1
+    }
+    return by_id, by_unique_formula
 
 
 def iter_gnome_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
-    """Stream GNoME CIFs directly from ``by_reduced_formula.zip`` joined with ``stable_materials_summary.csv``."""
+    """Stream GNoME CIFs directly from ``by_id.zip`` / ``by_reduced_formula.zip`` joined with summary CSV."""
     if not raw_dir.exists():
         return
 
-    summary_map = _load_gnome_summary(raw_dir)
+    summary_by_id, summary_by_formula = _load_gnome_summary(raw_dir)
+
+    def _lookup_gnome_meta(key: str, formula_hint: str = "") -> dict[str, Any]:
+        k_low = key.strip().lower()
+        meta = summary_by_id.get(k_low)
+        if meta is not None:
+            return meta
+        meta = summary_by_formula.get(k_low)
+        if meta is not None:
+            return meta
+        if formula_hint:
+            return summary_by_formula.get(formula_hint.strip().lower(), {})
+        return {}
 
     def _make_gnome_record(stem: str, cif_bytes: bytes) -> RawCrystalInput:
         cif_text = cif_bytes.decode("utf-8", errors="replace")
-        meta = summary_map.get(stem.lower(), {})
+        cif_meta = extract_cif_metadata(cif_text, fallback_id=stem)
+        meta = _lookup_gnome_meta(stem, cif_meta["formula_raw"])
         rec_id = str(meta.get("material_id") or stem)
-        cif_meta = extract_cif_metadata(cif_text, fallback_id=rec_id)
         formula_raw = str(meta.get("formula_raw") or cif_meta["formula_raw"] or "")
         return RawCrystalInput(
             source="gnome",
@@ -538,9 +626,14 @@ def iter_gnome_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                 if cif_text is None:
                     continue
                 mid = (
-                    row.get("Material Id") or row.get("material_id") or row.get("id") or f"{cpath.stem}:{idx}"
+                    row.get("MaterialId")
+                    or row.get("Material Id")
+                    or row.get("material_id")
+                    or row.get("id")
+                    or f"{cpath.stem}:{idx}"
                 ).strip()
-                meta = summary_map.get(mid.lower(), {})
+                rf_hint = (row.get("Reduced Formula") or row.get("pretty_formula") or "").strip()
+                meta = _lookup_gnome_meta(mid, rf_hint)
                 yield RawCrystalInput(
                     source="gnome",
                     source_record_id=mid,
@@ -589,7 +682,9 @@ def _load_wbm_summary(raw_dir: Path) -> dict[str, dict[str, Any]]:
                 if not mid:
                     continue
                 summary[mid] = {
-                    "formula": (row.get("formula") or row.get("pretty_formula") or "").strip(),
+                    "formula": (
+                        row.get("formula") or row.get("formula_from_cse") or row.get("pretty_formula") or ""
+                    ).strip(),
                     "uncorrected_energy": opt_float(row.get("uncorrected_energy")),
                     "energy_per_atom": first_float(
                         row.get("energy_per_atom"), row.get("uncorrected_energy_per_atom")
@@ -599,7 +694,11 @@ def _load_wbm_summary(raw_dir: Path) -> dict[str, dict[str, Any]]:
                         row.get("formation_energy_per_atom"),
                         row.get("e_form_per_atom_uncorrected"),
                     ),
-                    "band_gap": first_float(row.get("band_gap_pbe"), row.get("band_gap")),
+                    "band_gap": first_float(
+                        row.get("bandgap_pbe"),
+                        row.get("band_gap_pbe"),
+                        row.get("band_gap"),
+                    ),
                 }
     return summary
 
@@ -649,15 +748,20 @@ def iter_wbm_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                 )
                 gap = first_float(
                     smeta.get("band_gap"),
+                    cse.get("bandgap_pbe"),
                     cse.get("band_gap"),
+                    data.get("bandgap_pbe"),
                     data.get("band_gap"),
+                    wrapper.get("bandgap_pbe"),
                     wrapper.get("band_gap_pbe"),
                     wrapper.get("band_gap"),
                 )
                 formula_raw = str(
                     smeta.get("formula")
                     or wrapper.get("formula_from_cse")
+                    or cse.get("formula_from_cse")
                     or wrapper.get("formula")
+                    or data.get("formula_from_cse")
                     or data.get("formula")
                     or ""
                 )
@@ -703,7 +807,13 @@ def iter_wbm_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                 functional="PBE+U",
                 format="cif",
                 payload=cif_text,
-                formula_raw=(row.get("formula") or smeta.get("formula") or "").strip(),
+                formula_raw=(
+                    row.get("formula")
+                    or row.get("formula_from_cse")
+                    or row.get("pretty_formula")
+                    or smeta.get("formula")
+                    or ""
+                ).strip(),
                 temperature_K=0.0,
                 pressure_GPa=0.0,
                 e_tot_raw_eV_per_atom=first_float(row.get("energy_per_atom"), smeta.get("energy_per_atom")),
@@ -712,7 +822,12 @@ def iter_wbm_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                     row.get("formation_energy_per_atom"),
                     smeta.get("e_form_pa"),
                 ),
-                band_gap_eV=first_float(row.get("band_gap_pbe"), row.get("band_gap"), smeta.get("band_gap")),
+                band_gap_eV=first_float(
+                    row.get("bandgap_pbe"),
+                    row.get("band_gap_pbe"),
+                    row.get("band_gap"),
+                    smeta.get("band_gap"),
+                ),
                 extra_flags=_extract_wbm_step_flags(rec_id, {}, row),
             )
 
@@ -822,8 +937,11 @@ def fetch_mc3d_optimade(
     page_limit: int = 500,
     timeout: float = 120.0,
     base_url: str = MC3D_OPTIMADE_DEFAULT_URL,
+    *,
+    max_retries: int = 2,
+    retry_backoff: float = 0.05,
 ) -> Path:
-    """Paginate MC3D OPTIMADE v1 ``/structures`` endpoint into ``mc3d_optimade.jsonl.gz``."""
+    """Paginate MC3D OPTIMADE v1 ``/structures`` endpoint into ``mc3d_optimade.jsonl.gz`` with transient retries."""
     raw_dir.mkdir(parents=True, exist_ok=True)
     dest = raw_dir / "mc3d_optimade.jsonl.gz"
     tmp = dest.with_suffix(".gz.part")
@@ -832,29 +950,55 @@ def fetch_mc3d_optimade(
     next_url: str | None = f"{base_url}{sep}page_limit={page_limit}" if "page_limit=" not in base_url else base_url
     written = 0
 
-    with gzip.open(tmp, "wt", encoding="utf-8") as out_fh:
-        while next_url:
-            req = urllib.request.Request(next_url, headers={"User-Agent": "chemdb/0.2", "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-                page = json.loads(resp.read().decode("utf-8", errors="replace"))
-            data_list = page.get("data") or []
-            if not isinstance(data_list, list) or not data_list:
-                break
-            for entry in data_list:
-                out_fh.write(json.dumps(entry, separators=(",", ":"), ensure_ascii=False) + "\n")
-                written += 1
-                if max_records is not None and written >= max_records:
-                    next_url = None
+    try:
+        with gzip.open(tmp, "wt", encoding="utf-8") as out_fh:
+            while next_url:
+                page: dict[str, Any] | None = None
+                last_err: Exception | None = None
+                for attempt in range(max_retries + 1):
+                    try:
+                        req = urllib.request.Request(
+                            next_url,
+                            headers={"User-Agent": "chemdb/0.2", "Accept": "application/json"},
+                        )
+                        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                            page = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        break
+                    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                        last_err = exc
+                        if isinstance(exc, urllib.error.HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                            raise
+                        if attempt >= max_retries:
+                            raise
+                        if retry_backoff > 0:
+                            time.sleep(retry_backoff * (attempt + 1))
+
+                if page is None:
+                    if last_err is not None:
+                        raise last_err
                     break
-            else:
-                links = page.get("links") if isinstance(page.get("links"), dict) else {}
-                nxt = links.get("next")
-                if isinstance(nxt, dict):
-                    next_url = nxt.get("href")
-                elif isinstance(nxt, str) and nxt.strip():
-                    next_url = nxt.strip()
+
+                data_list = page.get("data") or []
+                if not isinstance(data_list, list) or not data_list:
+                    break
+                for entry in data_list:
+                    out_fh.write(json.dumps(entry, separators=(",", ":"), ensure_ascii=False) + "\n")
+                    written += 1
+                    if max_records is not None and written >= max_records:
+                        next_url = None
+                        break
                 else:
-                    next_url = None
+                    links = page.get("links") if isinstance(page.get("links"), dict) else {}
+                    nxt = links.get("next")
+                    if isinstance(nxt, dict):
+                        next_url = nxt.get("href")
+                    elif isinstance(nxt, str) and nxt.strip():
+                        next_url = nxt.strip()
+                    else:
+                        next_url = None
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
     tmp.replace(dest)
     return dest
@@ -864,7 +1008,9 @@ def _mc3d_custom_fetcher(target_dir: Path, force: bool, timeout: float) -> list[
     dest = target_dir / "mc3d_optimade.jsonl.gz"
     if not force and dest.exists():
         return [dest]
-    return [fetch_mc3d_optimade(target_dir, timeout=timeout)]
+    env_max = os.environ.get("CHEMDB_MC3D_MAX_RECORDS", "").strip()
+    max_records = int(env_max) if env_max else None
+    return [fetch_mc3d_optimade(target_dir, max_records=max_records, timeout=timeout)]
 
 
 def _detect_mc3d_functional(hint: str) -> str:
@@ -978,8 +1124,10 @@ def iter_mc3d_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
             for idx, (outer_key, item) in enumerate(iter_json_stream(fp)):
                 if not isinstance(item, dict):
                     continue
-                rec_id = str(item.get("id") or outer_key or f"{jf.stem}:{idx}").strip()
                 attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else item
+                rec_id = str(
+                    attrs.get("_mcloud_mc3d_id") or item.get("id") or outer_key or f"{jf.stem}:{idx}"
+                ).strip()
                 if "cif" in attrs and isinstance(attrs["cif"], str):
                     payload: Any = attrs["cif"]
                     fmt = "cif"
@@ -993,15 +1141,40 @@ def iter_mc3d_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                     fmt = "pmg_dict"
 
                 n_atoms = count_pmg_atoms(payload) if fmt == "pmg_dict" else 0.0
-                e_tot_pa = first_float(attrs.get("energy_per_atom"), attrs.get("_mc3d_energy_per_atom"))
+                if n_atoms <= 0.0:
+                    nsites_attr = opt_float(attrs.get("nsites"))
+                    if nsites_attr is not None and nsites_attr > 0.0:
+                        n_atoms = nsites_attr
+
+                e_tot_pa = first_float(
+                    attrs.get("_mcloud_total_energy_per_atom"),
+                    attrs.get("energy_per_atom"),
+                    attrs.get("_mc3d_energy_per_atom"),
+                )
                 if e_tot_pa is None:
                     tot_e = first_float(
+                        attrs.get("_mcloud_total_energy"),
                         attrs.get("total_energy"),
                         attrs.get("_mc3d_total_energy"),
                         item.get("energy"),
                     )
                     if tot_e is not None and n_atoms > 0.0:
                         e_tot_pa = tot_e / n_atoms
+
+                mag_density = first_float(attrs.get("mag_density"), attrs.get("_mcloud_mag_density"))
+                if mag_density is None:
+                    raw_mag = first_float(
+                        attrs.get("_mcloud_total_magnetization"),
+                        attrs.get("_mc3d_total_magnetization"),
+                        attrs.get("total_magnetization"),
+                    )
+                    vol = (
+                        pmg_structure_volume(payload)
+                        if fmt == "pmg_dict"
+                        else lattice_volume(attrs.get("lattice_vectors"))
+                    )
+                    if raw_mag is not None and vol > 1e-6:
+                        mag_density = abs(raw_mag) / vol
 
                 yield RawCrystalInput(
                     source="mc3d",
@@ -1019,10 +1192,16 @@ def iter_mc3d_records(raw_dir: Path) -> Iterator[RawCrystalInput]:
                     pressure_GPa=0.0,
                     e_tot_raw_eV_per_atom=e_tot_pa,
                     e_form_raw_eV_per_atom=first_float(
+                        attrs.get("_mcloud_formation_energy_per_atom"),
                         attrs.get("formation_energy_per_atom"),
                         attrs.get("_mc3d_formation_energy_per_atom"),
                     ),
-                    band_gap_eV=first_float(attrs.get("band_gap"), attrs.get("_mc3d_band_gap")),
+                    band_gap_eV=first_float(
+                        attrs.get("_mcloud_band_gap"),
+                        attrs.get("band_gap"),
+                        attrs.get("_mc3d_band_gap"),
+                    ),
+                    mag_density=mag_density,
                 )
 
 
@@ -1064,14 +1243,9 @@ ALEXANDRIA_SOURCE = CrystalSource(
     doi="10.1002/adma.202210788",
     upstream_version=ALEXANDRIA_UPSTREAM_VERSION,
     redistributable=True,
-    files=(
-        RemoteFile(
-            url="https://media.githubusercontent.com/media/microsoft/mattergen/main/data-release/alex-mp/alex_mp_20.zip",
-            filename="alex_mp_20.zip",
-        ),
-    ),
+    files=get_alexandria_shard_files(ALEXANDRIA_DEFAULT_PBE_SHARDS),
     iter_records=iter_alexandria_records,
-    notes="Supports fast alex_mp_20.zip (agm* rows) and full Bochum ICAMS .json.bz2 shards per functional.",
+    notes="Pins Bochum ICAMS .json.bz2 PBE/PBEsol DFT shards (configurable up to 45 PBE shards) and alex_mp_20.zip.",
 )
 
 GNOME_SOURCE = CrystalSource(
@@ -1090,12 +1264,12 @@ GNOME_SOURCE = CrystalSource(
             filename="stable_materials_summary.csv",
         ),
         RemoteFile(
-            url="https://storage.googleapis.com/gdm_materials_discovery/gnome_data/by_reduced_formula.zip",
-            filename="by_reduced_formula.zip",
+            url="https://storage.googleapis.com/gdm_materials_discovery/gnome_data/by_id.zip",
+            filename="by_id.zip",
         ),
     ),
     iter_records=iter_gnome_records,
-    notes="Streams 381k CIFs directly from by_reduced_formula.zip joined with stable_materials_summary.csv.",
+    notes="Streams 381k CIFs from by_id.zip (or by_reduced_formula.zip) joined with stable_materials_summary.csv.",
 )
 
 WBM_SOURCE = CrystalSource(
@@ -1134,8 +1308,8 @@ JARVIS_DFT_SOURCE = CrystalSource(
     redistributable=True,
     files=(
         RemoteFile(
-            url="https://figshare.com/ndownloader/files/40357663",
-            filename="jdft_3d.json.zip",
+            url="https://ndownloader.figshare.com/files/38521619",
+            filename="jdft_3d-12-12-2022.json.zip",
         ),
     ),
     iter_records=iter_jarvis_dft_records,

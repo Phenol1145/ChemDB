@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import itertools
 import math
+import warnings
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 
 import numpy as np
+import spglib
 from pymatgen.analysis.structure_matcher import AbstractComparator, StructureMatcher
 from pymatgen.core import DummySpecies, Lattice, Structure
 from scipy.optimize import linear_sum_assignment
@@ -173,6 +176,119 @@ def _lengths_and_cosines_from_gram6(
     c23 = max(-1.0, min(1.0, g23 / (lb * lc)))
     cos_mat = np.array([[1.0, c12, c13], [c12, 1.0, c23], [c13, c23, 1.0]], dtype=np.float64)
     return (la, lb, lc), cos_mat
+
+
+_NiggliInvariants = (
+    tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+        bool,
+        bool,
+    ]
+    | None
+)
+
+
+@functools.lru_cache(maxsize=65536)
+def _cached_niggli_invariants(
+    num_sites_prim: int,
+    gram_6: tuple[float, float, float, float, float, float],
+) -> _NiggliInvariants:
+    """Compute sorted Niggli reduced lengths/angles on lattice normalized to ``V / N = 1.0``."""
+    if num_sites_prim <= 0:
+        return None
+    lat = _lattice_from_gram6(gram_6)
+    vol = float(lat[0, 0] * lat[1, 1] * lat[2, 2])
+    if vol <= 0.0 or not math.isfinite(vol):
+        return None
+
+    scale = (float(num_sites_prim) / vol) ** (1.0 / 3.0)
+    lat_norm = np.ascontiguousarray(lat * scale, dtype=np.float64)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            nig = spglib.niggli_reduce(lat_norm)
+    except Exception:
+        return None
+    if nig is None or not np.all(np.isfinite(nig)):
+        return None
+
+    g = nig @ nig.T
+    g00 = float(g[0, 0])
+    g11 = float(g[1, 1])
+    g22 = float(g[2, 2])
+    g12 = float(g[1, 2])
+    g02 = float(g[0, 2])
+    g01 = float(g[0, 1])
+    if g00 <= 1e-18 or g11 <= 1e-18 or g22 <= 1e-18:
+        return None
+
+    l0 = math.sqrt(g00)
+    l1 = math.sqrt(g11)
+    l2 = math.sqrt(g22)
+    a0 = math.degrees(math.acos(max(-1.0, min(1.0, g12 / (l1 * l2)))))
+    a1 = math.degrees(math.acos(max(-1.0, min(1.0, g02 / (l0 * l2)))))
+    a2 = math.degrees(math.acos(max(-1.0, min(1.0, g01 / (l0 * l1)))))
+
+    # Half-edge (2|G_ij|=G_ii) and body-diagonal Niggli shear boundaries
+    near_shear_boundary = (
+        abs(2.0 * abs(g12) - g11) <= 0.25 * g11
+        or abs(2.0 * abs(g02) - g00) <= 0.25 * g00
+        or abs(2.0 * abs(g01) - g00) <= 0.25 * g00
+        or abs(2.0 * (abs(g12) + abs(g02) + abs(g01)) - (g00 + g11)) <= 0.25 * (g00 + g11)
+    )
+    # Type-I / Type-II 90-deg sign boundary (flips theta <-> 180 - theta, leaving min(theta, 180-theta) continuous)
+    near_90_boundary = abs(a0 - 90.0) <= 8.0 or abs(a1 - 90.0) <= 8.0 or abs(a2 - 90.0) <= 8.0
+
+    lengths_sorted = tuple(sorted((l0, l1, l2)))
+    angles_sorted = tuple(sorted((a0, a1, a2)))
+    folded_sorted = tuple(sorted((min(a0, 180.0 - a0), min(a1, 180.0 - a1), min(a2, 180.0 - a2))))
+    return (
+        (lengths_sorted[0], lengths_sorted[1], lengths_sorted[2]),
+        (angles_sorted[0], angles_sorted[1], angles_sorted[2]),
+        (folded_sorted[0], folded_sorted[1], folded_sorted[2]),
+        near_shear_boundary,
+        near_90_boundary,
+    )
+
+
+def _niggli_invariants_for_record(rec: StandardizedCrystal) -> _NiggliInvariants:
+    g6 = rec.gram_6
+    key_g6 = (float(g6[0]), float(g6[1]), float(g6[2]), float(g6[3]), float(g6[4]), float(g6[5]))
+    return _cached_niggli_invariants(int(rec.num_sites_prim), key_g6)
+
+
+def _niggli_invariants_compatible(
+    nig_a: _NiggliInvariants,
+    nig_b: _NiggliInvariants,
+    ltol: float,
+    angle_tol: float,
+) -> bool:
+    """Return ``False`` only when Niggli lengths or interior Niggli angles are wildly incompatible."""
+    if nig_a is None or nig_b is None:
+        return True
+    la, aa, fa, sba, n90a = nig_a
+    lb, ab, fb, sbb, n90b = nig_b
+
+    len_tol = min(2.0 * ltol, 0.45)
+    for k in range(3):
+        xa = la[k]
+        xb = lb[k]
+        if abs(xa - xb) / max(min(xa, xb), 1e-12) > len_tol:
+            return False
+
+    if not (sba or sbb):
+        ang_tol = max(2.5 * angle_tol, 15.0)
+        for k in range(3):
+            if abs(fa[k] - fb[k]) > ang_tol:
+                return False
+        if not (n90a or n90b):
+            for k in range(3):
+                if abs(aa[k] - ab[k]) > ang_tol:
+                    return False
+
+    return True
 
 
 def _cell_composition_l1(rec_a: StandardizedCrystal, rec_b: StandardizedCrystal) -> float:
@@ -394,27 +510,33 @@ def _pymatgen_vca_match(
     species_a = [_get_dummy_species(comp_id[i]) for i in range(na)]
     species_b = [_get_dummy_species(comp_id[na + j]) for j in range(nb)]
 
-    lat_a = Lattice(_lattice_from_gram6(rec_a.gram_6))
-    lat_b = Lattice(_lattice_from_gram6(rec_b.gram_6))
+    # Reduce lattices directly via C spglib and bypass StructureMatcher._get_reduced_istructure,
+    # whose global @lru_cache hashes SiteOrderedIStructure solely by DummySpecies composition
+    # (causing O(N^2) Structure.__eq__ hash-collision chains across identical-stoichiometry calls).
+    lat_nig_a, coords_nig_a, _ = _fast_niggli_cell(rec_a.gram_6, rec_a.frac_coords)
+    lat_nig_b, coords_nig_b, _ = _fast_niggli_cell(rec_b.gram_6, rec_b.frac_coords)
 
     s_a = Structure(
-        lat_a,
+        Lattice(lat_nig_a),
         species_a,
-        rec_a.frac_coords,
+        coords_nig_a,
         site_properties={"occ_idx": list(range(na))},
     )
     s_b = Structure(
-        lat_b,
+        Lattice(lat_nig_b),
         species_b,
-        rec_b.frac_coords,
+        coords_nig_b,
         site_properties={"occ_idx": list(range(na, na + nb))},
     )
+    if na != nb:
+        s_a = s_a.get_primitive_structure()
+        s_b = s_b.get_primitive_structure()
 
     sm = StructureMatcher(
         ltol=ltol,
         stol=stol,
         angle_tol=angle_tol,
-        primitive_cell=True,
+        primitive_cell=(na != nb),
         scale=True,
         attempt_supercell=(na != nb),
     )
@@ -423,7 +545,7 @@ def _pymatgen_vca_match(
     if sm._comparator.get_hash(s1p.composition) != sm._comparator.get_hash(s2p.composition):
         return False
 
-    r1, r2, fu, s1_sc = sm._preprocess(s1p, s2p)
+    r1, r2, fu, s1_sc = sm._preprocess(s1p, s2p, skip_structure_reduction=True)
     match = sm._match(r1, r2, fu, s1_sc, break_on_match=all_cliques)
     if match is None or match[0] > stol:
         return False
@@ -468,15 +590,109 @@ def _pymatgen_vca_match(
     return bool(sm_exact.fit(exact_s1, exact_s2, skip_structure_reduction=True))
 
 
-def structures_match_vca(
+def _fast_niggli_cell(
+    gram_6: Sequence[float],
+    frac_coords: Sequence[Sequence[float]],
+) -> tuple[np.ndarray, list[tuple[float, float, float]], bool]:
+    """Compute ``SL(3, Z)`` Niggli-reduced lattice and wrapped fractional coordinates via C ``spglib``."""
+    lat = _lattice_from_gram6(gram_6)
+    vol = float(lat[0, 0] * lat[1, 1] * lat[2, 2])
+    if vol <= 1e-12 or not math.isfinite(vol):
+        return lat, [(float(c[0]), float(c[1]), float(c[2])) for c in frac_coords], False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            nig = spglib.niggli_reduce(np.ascontiguousarray(lat, dtype=np.float64))
+    except Exception:
+        nig = None
+    if nig is None or not np.all(np.isfinite(nig)):
+        return lat, [(float(c[0]), float(c[1]), float(c[2])) for c in frac_coords], False
+
+    u_mat = np.round(nig @ np.linalg.inv(lat))
+    det_u = float(np.linalg.det(u_mat))
+    if abs(abs(det_u) - 1.0) > 1e-3:
+        return lat, [(float(c[0]), float(c[1]), float(c[2])) for c in frac_coords], False
+    if det_u < 0.0:
+        u_mat = -u_mat
+
+    is_nontrivial_shear = not (
+        bool(np.all(np.sum(np.abs(u_mat) > 0.5, axis=1) == 1))
+        and bool(np.all(np.sum(np.abs(u_mat) > 0.5, axis=0) == 1))
+    )
+    lat_nig = u_mat @ lat
+    f_in = np.asarray(frac_coords, dtype=np.float64)
+    f_nig = (f_in @ np.linalg.inv(u_mat)) % 1.0
+    coords_nig = [(float(row[0]), float(row[1]), float(row[2])) for row in f_nig]
+    return lat_nig, coords_nig, is_nontrivial_shear
+
+
+def _niggli_reduce_record(rec: StandardizedCrystal) -> StandardizedCrystal | None:
+    """Project ``rec`` onto its ``SL(3, Z)`` Niggli-reduced primitive cell if non-trivial."""
+    lat_nig, coords_nig, is_nontrivial = _fast_niggli_cell(rec.gram_6, rec.frac_coords)
+    if not is_nontrivial:
+        return None
+    g = lat_nig @ lat_nig.T
+    gram_6_nig = (
+        float(g[0, 0]),
+        float(g[1, 1]),
+        float(g[2, 2]),
+        float(g[1, 2]),
+        float(g[0, 2]),
+        float(g[0, 1]),
+    )
+    return StandardizedCrystal(
+        record_id=rec.record_id,
+        source=rec.source,
+        source_record_id=rec.source_record_id,
+        upstream_commit_or_version=rec.upstream_commit_or_version,
+        sha256=rec.sha256,
+        doi=rec.doi,
+        license=rec.license,
+        redistributable=rec.redistributable,
+        method=rec.method,
+        functional=rec.functional,
+        temperature_K=rec.temperature_K,
+        pressure_GPa=rec.pressure_GPa,
+        formula_raw=rec.formula_raw,
+        formula=rec.formula,
+        formula_key=rec.formula_key,
+        formula_key_6dp=rec.formula_key_6dp,
+        chemsys=rec.chemsys,
+        n_elements=rec.n_elements,
+        is_stoichiometric=rec.is_stoichiometric,
+        has_substitutional_disorder=rec.has_substitutional_disorder,
+        has_vacancy_disorder=rec.has_vacancy_disorder,
+        num_sites_prim=rec.num_sites_prim,
+        gram_6=gram_6_nig,
+        volume_A3=rec.volume_A3,
+        min_dist_A=rec.min_dist_A,
+        sg_number=rec.sg_number,
+        bravais=rec.bravais,
+        macro_pg=rec.macro_pg,
+        wyckoff_signature=rec.wyckoff_signature,
+        frac_coords=coords_nig,
+        orbit_ids=rec.orbit_ids,
+        site_pg_ids=rec.site_pg_ids,
+        wyckoff_dims=rec.wyckoff_dims,
+        site_species_occ=rec.site_species_occ,
+        min_site_total_occupancy=rec.min_site_total_occupancy,
+        config_entropy_kB_per_site=rec.config_entropy_kB_per_site,
+    )
+
+
+def _structures_match_vca_core(
     rec_a: StandardizedCrystal,
     rec_b: StandardizedCrystal,
-    ltol: float = 0.2,
-    stol: float = 0.3,
-    angle_tol: float = 5.0,
-    occ_l1_tol: float = 0.05,
+    ltol: float,
+    stol: float,
+    angle_tol: float,
+    occ_l1_tol: float,
+    nig_a: _NiggliInvariants = None,
+    nig_b: _NiggliInvariants = None,
+    nig_rec_a: StandardizedCrystal | None = None,
+    nig_rec_b: StandardizedCrystal | None = None,
+    has_precomputed_niggli: bool = False,
 ) -> bool:
-    """Determine 3D periodic affine + 119-D VCA occupancy equivalence of two standardized crystals."""
     if rec_a is rec_b:
         return True
 
@@ -485,6 +701,8 @@ def structures_match_vca(
     key_b = (rec_b.num_sites_prim, round(rec_b.volume_A3, 6), rec_b.record_id)
     if key_b < key_a:
         rec_a, rec_b = rec_b, rec_a
+        nig_a, nig_b = nig_b, nig_a
+        nig_rec_a, nig_rec_b = nig_rec_b, nig_rec_a
 
     na = rec_a.num_sites_prim
     nb = rec_b.num_sites_prim
@@ -524,6 +742,22 @@ def structures_match_vca(
         if _fast_direct_permuted_match(rec_a, rec_b, compat, ltol=ltol, stol=stol, angle_tol=angle_tol):
             return True
 
+        # Fast C spglib Niggli invariant screen before allocating pymatgen.Structure objects
+        if not has_precomputed_niggli:
+            nig_a = _niggli_invariants_for_record(rec_a)
+            nig_b = _niggli_invariants_for_record(rec_b)
+            nig_rec_a = _niggli_reduce_record(rec_a)
+            nig_rec_b = _niggli_reduce_record(rec_b)
+        if not _niggli_invariants_compatible(nig_a, nig_b, ltol=ltol, angle_tol=angle_tol):
+            return False
+
+        # If either record required a non-trivial SL(3, Z) shear to reach its Niggli cell, test direct match
+        if nig_rec_a is not None or nig_rec_b is not None:
+            eff_a = rec_a if nig_rec_a is None else nig_rec_a
+            eff_b = rec_b if nig_rec_b is None else nig_rec_b
+            if _fast_direct_permuted_match(eff_a, eff_b, compat, ltol=ltol, stol=stol, angle_tol=angle_tol):
+                return True
+
     # Build full (na + nb) x (na + nb) pairwise occupancy compatibility matrix for pymatgen fallback
     all_occs = list(rec_a.site_species_occ) + list(rec_b.site_species_occ)
     n_tot = na + nb
@@ -547,6 +781,25 @@ def structures_match_vca(
         ltol=ltol,
         stol=stol,
         angle_tol=angle_tol,
+    )
+
+
+def structures_match_vca(
+    rec_a: StandardizedCrystal,
+    rec_b: StandardizedCrystal,
+    ltol: float = 0.2,
+    stol: float = 0.3,
+    angle_tol: float = 5.0,
+    occ_l1_tol: float = 0.05,
+) -> bool:
+    """Determine 3D periodic affine + 119-D VCA occupancy equivalence of two standardized crystals."""
+    return _structures_match_vca_core(
+        rec_a,
+        rec_b,
+        ltol=ltol,
+        stol=stol,
+        angle_tol=angle_tol,
+        occ_l1_tol=occ_l1_tol,
     )
 
 
@@ -679,39 +932,44 @@ def assign_polymorph_structure_keys(
             components.append((rep, bucket, fp_base, _ck_from_fingerprint(fp_base)))
             continue
 
-        # Sort deterministically by canonical_sort_key before connected-component discovery
+        # Sort deterministically by canonical_sort_key and match only against canonical representatives
+        # comp_reps (cutting O(m^2) down to O(m * C)), with pre-cached spglib Niggli invariants per record.
         ordered = sorted(bucket, key=canonical_sort_key)
-        m = len(ordered)
-        parent = list(range(m))
+        niggli_list = [_niggli_invariants_for_record(rec) for rec in ordered]
+        niggli_recs = [_niggli_reduce_record(rec) for rec in ordered]
+        comp_reps: list[int] = []
+        comp_groups: dict[int, list[StandardizedCrystal]] = {}
 
-        for i in range(m):
-            rec_i = ordered[i]
-            for j in range(i + 1, m):
-                ri = _uf_find(parent, i)
-                rj = _uf_find(parent, j)
-                if ri == rj:
-                    continue
-                if structures_match_vca(
-                    rec_i,
-                    ordered[j],
+        for idx, rec in enumerate(ordered):
+            nig_idx = niggli_list[idx]
+            nig_rec_idx = niggli_recs[idx]
+            matched_rep: int | None = None
+            for rep_idx in comp_reps:
+                if _structures_match_vca_core(
+                    ordered[rep_idx],
+                    rec,
                     ltol=ltol,
                     stol=stol,
                     angle_tol=angle_tol,
                     occ_l1_tol=occ_l1_tol,
+                    nig_a=niggli_list[rep_idx],
+                    nig_b=nig_idx,
+                    nig_rec_a=niggli_recs[rep_idx],
+                    nig_rec_b=nig_rec_idx,
+                    has_precomputed_niggli=True,
                 ):
-                    if ri < rj:
-                        parent[rj] = ri
-                    else:
-                        parent[ri] = rj
+                    matched_rep = rep_idx
+                    break
+            if matched_rep is not None:
+                comp_groups[matched_rep].append(rec)
+            else:
+                comp_reps.append(idx)
+                comp_groups[idx] = [rec]
 
-        comp_groups: dict[int, list[StandardizedCrystal]] = defaultdict(list)
-        for idx, rec in enumerate(ordered):
-            comp_groups[_uf_find(parent, idx)].append(rec)
-
-        for root in sorted(comp_groups.keys()):
-            grp = comp_groups[root]
-            # ordered[root] is already min(grp, key=canonical_sort_key) since root <= all members
-            rep = min(grp, key=canonical_sort_key)
+        for rep_idx in comp_reps:
+            grp = comp_groups[rep_idx]
+            # ordered[rep_idx] is strictly min(grp, key=canonical_sort_key) because ordered is pre-sorted
+            rep = ordered[rep_idx]
             fp_base = _canonical_fingerprint_base(rep)
             components.append((rep, grp, fp_base, _ck_from_fingerprint(fp_base)))
 

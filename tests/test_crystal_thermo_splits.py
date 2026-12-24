@@ -16,7 +16,11 @@ from chemdb.crystal.calibration import (
     fit_mp2020_calibration,
 )
 from chemdb.crystal.hull import compute_closed_simplex_e_hull
+from chemdb.crystal.schema import TRAJECTORY_ARROW_SCHEMA as CANONICAL_TRAJECTORY_ARROW_SCHEMA
 from chemdb.crystal.splits import assign_zero_leakage_splits, audit_zero_leakage
+from chemdb.crystal.trajectories import (
+    TRAJECTORY_ARROW_SCHEMA as TRAJECTORIES_MOD_SCHEMA,
+)
 from chemdb.crystal.trajectories import (
     read_trajectory_partition,
     validate_trajectory_frames,
@@ -295,6 +299,96 @@ def test_calibration_e_tot_ref_mode_and_fallback_anchor_key() -> None:
     assert true_mu[18] == pytest.approx(-0.05)
 
 
+def test_calibration_e_tot_ref_guards_uncalibrated_elements_and_extreme_outliers() -> None:
+    """Critical #4: QE-style deep semicore e_tot_ref channels skip uncalibrated elements & >25 eV outliers."""
+    # QE SSSP deep semicore chemical potentials (eV/atom): Sr(38), Ti(22), O(8)
+    mu_qe = {38: -3751.40, 22: -1604.20, 8: -442.80}
+
+    def _qe_etot(comp: dict[int, int], e_form_true: float) -> float:
+        tot = float(sum(comp.values()))
+        ref_sum = sum((amt / tot) * mu_qe[z] for z, amt in comp.items())
+        return ref_sum + e_form_true
+
+    # Full-rank Sr-Ti-O anchors (SrO, TiO2, TiO, SrTiO3) + held-out Sr2TiO4 + unanchored BaTiO3 & XeO3
+    anchor_specs = [
+        ("sro", {38: 1, 8: 1}, -3.060, "ck_qe_sro"),
+        ("tio2", {22: 1, 8: 2}, -3.260, "ck_qe_tio2"),
+        ("tio", {22: 1, 8: 1}, -2.680, "ck_qe_tio"),
+        ("srtio3", {38: 1, 22: 1, 8: 3}, -3.450, "ck_qe_srtio3"),
+    ]
+    records: list[StandardizedCrystal] = []
+    for tag, comp, e_form, sk in anchor_specs:
+        records.append(
+            _make_crystal(
+                "mp2020", f"mp-{tag}", comp, functional="GGA/GGA+U",
+                structure_key=sk, e_form_raw=e_form,
+            )
+        )
+        records.append(
+            _make_crystal(
+                "mc3d", f"mc-{tag}", comp, functional="PBEsol",
+                structure_key=sk, e_form_raw=None, e_tot_raw=_qe_etot(comp, e_form),
+            )
+        )
+
+    # Held-out non-anchor Sr2TiO4 in mc3d::PBEsol (Sr=38, Ti=22, O=8 are all calibrated!)
+    true_eform_sr2tio4 = -3.310
+    mc_sr2tio4 = _make_crystal(
+        "mc3d", "mc-sr2tio4", {38: 2, 22: 1, 8: 4}, functional="PBEsol",
+        structure_key="ck_qe_sr2tio4_only", e_form_raw=None,
+        e_tot_raw=_qe_etot({38: 2, 22: 1, 8: 4}, true_eform_sr2tio4),
+    )
+    # Unanchored Ba(56) and Xe(54): NEITHER mp2020 anchor NOR pure-element record in mc3d::PBEsol!
+    mc_batio3_uncal = _make_crystal(
+        "mc3d", "mc-batio3-uncal", {56: 1, 22: 1, 8: 3}, functional="PBEsol",
+        structure_key="ck_qe_batio3_uncal", e_form_raw=None, e_tot_raw=-1385.60,
+    )
+    mc_xeo3_uncal = _make_crystal(
+        "mc3d", "mc-xeo3-uncal", {54: 1, 8: 3}, functional="PBEsol",
+        structure_key="ck_qe_xeo3_uncal", e_form_raw=None, e_tot_raw=-768.20,
+    )
+    # Corrupted extreme-outlier record on calibrated elements (|pred_e| ~ 48.45 > 25.0 eV/atom)
+    mc_sto_outlier = _make_crystal(
+        "mc3d", "mc-srtio3-outlier", {38: 1, 22: 1, 8: 3}, functional="PBEsol",
+        structure_key="ck_qe_srtio3_bad", e_form_raw=None,
+        e_tot_raw=_qe_etot({38: 1, 22: 1, 8: 3}, -48.45),
+    )
+    records.extend([mc_sr2tio4, mc_batio3_uncal, mc_xeo3_uncal, mc_sto_outlier])
+
+    model = fit_mp2020_calibration(records)
+    ch_cal = model.channels["mc3d::PBEsol"]
+    assert ch_cal.energy_mode == "e_tot_ref"
+    # Only anchored or pure-element species {8, 22, 38} may appear in element_params!
+    assert set(ch_cal.element_params.keys()) == {8, 22, 38}
+    assert 56 not in ch_cal.element_params
+    assert 54 not in ch_cal.element_params
+
+    stats = apply_mp2020_calibration(records, model)
+    mc_stats = stats["mc3d::PBEsol"]
+    assert mc_stats["n_calibrated"] == 5  # 4 anchors + held-out Sr2TiO4
+    assert mc_stats["n_skipped"] == 3  # BaTiO3, XeO3, and extreme outlier SrTiO3
+
+    # Calibrated compounds recover < 5 meV/atom accuracy!
+    mc_sto = next(r for r in records if r.source_record_id == "mc-srtio3")
+    assert mc_sto.e_form_mp2020_cal_eV_per_atom == pytest.approx(-3.450, abs=0.005)
+    assert mc_sr2tio4.e_form_mp2020_cal_eV_per_atom == pytest.approx(true_eform_sr2tio4, abs=0.005)
+
+    # Unanchored & extreme outlier compounds safely guarded to None
+    assert mc_batio3_uncal.e_form_mp2020_cal_eV_per_atom is None
+    assert mc_xeo3_uncal.e_form_mp2020_cal_eV_per_atom is None
+    assert mc_sto_outlier.e_form_mp2020_cal_eV_per_atom is None
+
+    # Convex hull remains uncorrupted (SrTiO3 lies on hull at 0.0 eV/atom instead of +1800 eV/atom collapse!)
+    # Exact tie-line for Sr2TiO4 (2/7 SrO + 5/7 SrTiO3) = (2*(-3.060) + 5*(-3.450))/7 = -3.338571 -> e_hull = 0.028571
+    compute_closed_simplex_e_hull(records)
+    assert mc_sto.e_above_hull_mp2020_eV_per_atom is not None
+    assert mc_sto.e_above_hull_mp2020_eV_per_atom == pytest.approx(0.0, abs=0.005)
+    assert mc_sr2tio4.e_above_hull_mp2020_eV_per_atom == pytest.approx(0.028571, abs=0.005)
+    assert mc_batio3_uncal.e_above_hull_mp2020_eV_per_atom is None
+    assert mc_xeo3_uncal.e_above_hull_mp2020_eV_per_atom is None
+    assert mc_sto_outlier.e_above_hull_mp2020_eV_per_atom is None
+
+
 # ---------------------------------------------------------------------------
 # 2. Stage 3.2 — Closed-Simplex Convex Hull & Tier Classifier Tests
 # ---------------------------------------------------------------------------
@@ -454,6 +548,9 @@ def test_trajectory_validation_and_zstd_parquet_partition_roundtrip(tmp_path: Pa
     with pytest.raises(ValueError, match="parent_structure_key"):
         validate_trajectory_frames([f1, f2], valid_parent_keys={"ck_parent_a"})
 
+    # Minor #12: unified schema between chemdb.crystal.schema and chemdb.crystal.trajectories
+    assert TRAJECTORIES_MOD_SCHEMA is CANONICAL_TRAJECTORY_ARROW_SCHEMA
+
     # Writing must strictly target out_root / "trajectories" / shard_name with ZSTD compression
     out_path = write_trajectory_partition(
         [f1, f2],
@@ -464,15 +561,50 @@ def test_trajectory_validation_and_zstd_parquet_partition_roundtrip(tmp_path: Pa
     assert out_path == tmp_path / "trajectories" / "part-00000.parquet"
     assert not (tmp_path / "structures.parquet").exists()
 
-    meta = pq.read_metadata(out_path)
-    assert meta.row_group(0).column(0).compression.upper() == "ZSTD"
+    pf = pq.ParquetFile(out_path)
+    assert pf.metadata.row_group(0).column(0).compression.upper() == "ZSTD"
+    assert pf.schema_arrow.equals(CANONICAL_TRAJECTORY_ARROW_SCHEMA)
 
     loaded = read_trajectory_partition(out_path)
-    assert loaded == [f1, f2]
+    assert len(loaded) == 2
+    for orig, got in zip([f1, f2], loaded, strict=True):
+        assert got.frame_id == orig.frame_id
+        assert got.source == orig.source
+        assert got.source_record_id == orig.source_record_id
+        assert got.parent_structure_key == orig.parent_structure_key
+        assert got.step_index == orig.step_index
+        assert got.chemsys == orig.chemsys
+        assert got.formula_key_6dp == orig.formula_key_6dp
+        assert got.num_sites == orig.num_sites
+        assert got.gram_6 == pytest.approx(orig.gram_6, abs=1e-6)
+        assert got.volume_A3 == pytest.approx(orig.volume_A3, abs=1e-5)
+        for c_got, c_orig in zip(got.frac_coords, orig.frac_coords, strict=True):
+            assert c_got == pytest.approx(c_orig, abs=1e-6)
+        assert got.atomic_numbers == orig.atomic_numbers
+        assert got.e_tot_raw_eV_per_atom == pytest.approx(orig.e_tot_raw_eV_per_atom, abs=1e-6)
+        if orig.max_force_eV_A is None:
+            assert got.max_force_eV_A is None
+        else:
+            assert got.max_force_eV_A == pytest.approx(orig.max_force_eV_A, abs=1e-6)
+        if orig.forces_eV_A is None:
+            assert got.forces_eV_A is None
+        else:
+            assert got.forces_eV_A is not None
+            for v_got, v_orig in zip(got.forces_eV_A, orig.forces_eV_A, strict=True):
+                assert v_got == pytest.approx(v_orig, abs=1e-6)
+        if orig.stress_voigt_GPa is None:
+            assert got.stress_voigt_GPa is None
+        else:
+            assert got.stress_voigt_GPa == pytest.approx(orig.stress_voigt_GPa, abs=1e-6)
+        assert got.license == orig.license
+        assert got.redistributable == orig.redistributable
+        assert got.split_id == orig.split_id
 
-    # Guard against writing structures.parquet as shard_name
+    # Guard against writing structures.parquet or path traversal as shard_name
     with pytest.raises(ValueError):
         write_trajectory_partition([f1], tmp_path, shard_name="structures.parquet")
+    with pytest.raises(ValueError):
+        write_trajectory_partition([f1], tmp_path, shard_name="../escape.parquet")
 
 
 # ---------------------------------------------------------------------------

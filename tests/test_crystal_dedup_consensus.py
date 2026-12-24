@@ -732,3 +732,131 @@ def test_throughput_5000_synthetic_records_under_2s() -> None:
     assert n_unique == 3800 + 400
     assert elapsed < 2.0, f"Deduplicating 5,000 crystals took {elapsed:.3f}s (expected < 2.0s)"
     assert not any(math.isnan(r.volume_A3) or not r.structure_key for r in records)
+
+
+def test_high_multiplicity_sio2_bucket_300_records_15_polymorphs_under_0_5s() -> None:
+    """Important #9: 300 SiO2 records in a single micro-bucket across 15 polymorphs group in < 0.5s."""
+    rng = random.Random(2026)
+    sources = ("mp2020", "alexandria", "oqmd", "cod", "mc3d")
+    occ_base = [[(14, 1.0)], [(14, 1.0)], [(8, 1.0)], [(8, 1.0)], [(8, 1.0)], [(8, 1.0)]]
+    base_coords = np.array(
+        [
+            [0.10, 0.20, 0.15],
+            [0.60, 0.70, 0.65],
+            [0.25, 0.45, 0.35],
+            [0.75, 0.95, 0.85],
+            [0.40, 0.15, 0.55],
+            [0.90, 0.65, 0.05],
+        ],
+        dtype=np.float64,
+    )
+    m_unimod = np.array([[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    m_unimod_inv = np.linalg.inv(m_unimod)
+
+    # 15 genuinely distinct reduced 3D SiO2 unit-cell shapes across a 5 x 3 (c/a, b/a + angle) grid:
+    # All 300 records share (chemsys="O-Si", formula_key_6dp="O0.666667Si0.333333", sg_number=14,
+    # orbit_ids=[0,0,1,1,2,2]) so Stage 4a places all 300 records into ONE single micro-bucket of size m = 300!
+    records: list[StandardizedCrystal] = []
+    expected_poly_by_id: dict[str, int] = {}
+
+    for p_idx in range(15):
+        tier = p_idx // 3  # 0..4 -> c/a grows by 1.55^tier
+        branch = p_idx % 3  # 0..2 -> orthorhombic rod, monoclinic plate (gamma=72 deg), triclinic (73, 73, 73 deg)
+        c_scale = 4.60 * (1.58**tier)
+        if branch == 0:
+            # Rod-like orthorhombic: (3.8, 4.1, c_scale), angles (90, 90, 90)
+            base_lat = np.diag([3.80, 4.10, c_scale])
+        elif branch == 1:
+            # Plate-like monoclinic: (3.3, c_scale, c_scale) with angle 72 deg (interior to Niggli domain)
+            ang = math.radians(72.0)
+            base_lat = np.array(
+                [
+                    [3.30, 0.0, 0.0],
+                    [0.0, c_scale, 0.0],
+                    [0.0, c_scale * math.cos(ang), c_scale * math.sin(ang)],
+                ],
+                dtype=np.float64,
+            )
+        else:
+            # Triclinic / anisotropic with angle 73 deg and distinct (a, 1.52*a, c_scale) aspect ratio
+            ang = math.radians(73.0)
+            b_mid = 5.40 * (1.28**tier)
+            base_lat = np.array(
+                [
+                    [3.60, 0.0, 0.0],
+                    [3.60 * math.cos(ang), b_mid * math.sin(ang), 0.0],
+                    [0.0, b_mid * math.cos(ang) * 0.5, c_scale],
+                ],
+                dtype=np.float64,
+            )
+
+        # Distinct internal Wyckoff motif per polymorph p_idx
+        motif_offset = np.array(
+            [
+                [0.0, 0.023 * p_idx, 0.0],
+                [0.0, -0.023 * p_idx, 0.0],
+                [0.019 * p_idx, 0.0, 0.0],
+                [-0.019 * p_idx, 0.0, 0.0],
+                [0.0, 0.0, 0.017 * p_idx],
+                [0.0, 0.0, -0.017 * p_idx],
+            ],
+            dtype=np.float64,
+        )
+        poly_coords = (base_coords + motif_offset) % 1.0
+        for r_idx in range(20):
+            src = sources[r_idx % len(sources)]
+            srid = f"{src}-sio2-p{p_idx:02d}-r{r_idx:02d}"
+            scale = 1.0 + (r_idx - 10) * 0.0015
+            shift = np.array([0.07 * r_idx, 0.11 * r_idx, 0.05 * r_idx], dtype=np.float64)
+            jitter = np.array(
+                [[((i + r_idx) % 3 - 1) * 0.0008, ((i * 2 + r_idx) % 3 - 1) * 0.0008, 0.0] for i in range(6)],
+                dtype=np.float64,
+            )
+            coords = (poly_coords + jitter + shift) % 1.0
+            lat = base_lat * scale
+
+            if r_idx == 19:
+                # Include a unimodular-sheared replica per polymorph to ensure fallback path stays 100% intact
+                lat = m_unimod @ lat
+                coords = (coords @ m_unimod_inv) % 1.0
+            elif r_idx % 4 == 2:
+                # Axis permutation (b, c, a)
+                lat = lat[(1, 2, 0), :]
+                coords = coords[:, (1, 2, 0)]
+
+            # Permute site listing order on odd replicas (preserving Si vs O occupancies)
+            perm = [1, 0, 3, 2, 5, 4] if (r_idx % 2 == 1) else [0, 1, 2, 3, 4, 5]
+            coords_list = [(float(coords[k, 0]), float(coords[k, 1]), float(coords[k, 2])) for k in perm]
+            occ_list = [occ_base[k] for k in perm]
+
+            rec = _make_crystal(
+                source=src,
+                source_record_id=srid,
+                chemsys="O-Si",
+                formula_key_6dp="O0.666667Si0.333333",
+                lattice_mat=lat,
+                frac_coords=coords_list,
+                site_species_occ=occ_list,
+                sg_number=14,
+                sg_number_coarse=14,
+                orbit_ids=[0, 0, 1, 1, 2, 2],
+                e_form_cal=-3.05 + 0.01 * p_idx + 0.0002 * r_idx,
+            )
+            records.append(rec)
+            expected_poly_by_id[rec.record_id] = p_idx
+
+    rng.shuffle(records)
+    assert len(records) == 300
+
+    t0 = time.perf_counter()
+    n_classes = assign_polymorph_structure_keys(records)
+    elapsed = time.perf_counter() - t0
+
+    assert n_classes == 15
+    keys_by_poly: dict[int, set[str]] = {p: set() for p in range(15)}
+    for rec in records:
+        keys_by_poly[expected_poly_by_id[rec.record_id]].add(rec.structure_key)
+    for p in range(15):
+        assert len(keys_by_poly[p]) == 1, f"Polymorph {p} split across {keys_by_poly[p]}"
+    assert len({next(iter(s)) for s in keys_by_poly.values()}) == 15
+    assert elapsed < 0.5, f"300-record single-bucket SiO2 dedup took {elapsed:.3f}s (expected < 0.5s)"

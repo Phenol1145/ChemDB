@@ -8,9 +8,13 @@ import numpy as np
 import pytest
 
 from chemdb.crystal.parser import CrystalParseError, parse_raw_crystal
-from chemdb.crystal.symmetry import POINT_GROUPS_32, standardize_crystal_symmetry
-from chemdb.crystal.types import REJECT_CODES_ORDERED, RawCrystalInput
-from chemdb.crystal.validate import is_organic_molecular_crystal, validate_and_standardize
+from chemdb.crystal.symmetry import POINT_GROUPS_32, _quantize_virtual_species, standardize_crystal_symmetry
+from chemdb.crystal.types import REJECT_CODES_ORDERED, RawCrystalInput, make_record_id
+from chemdb.crystal.validate import (
+    compute_upstream_dup_keys,
+    is_organic_molecular_crystal,
+    validate_and_standardize,
+)
 
 
 def _raw(
@@ -692,4 +696,229 @@ loop_
     _, _, _, g23, g13, g12 = std_m.gram_6
     assert abs(g23) < 1e-6 and abs(g12) < 1e-6
     assert abs(g13) > 1.0
+
+
+# ---------------------------------------------------------------------------
+# 5. Senior Code Review Regression Tests (#6, #7, #11)
+# ---------------------------------------------------------------------------
+
+
+P63MMC_24_SYMOPS = [
+    "x, y, z",
+    "-y, x-y, z",
+    "-x+y, -x, z",
+    "-x, -y, z+1/2",
+    "y, -x+y, z+1/2",
+    "x-y, x, z+1/2",
+    "y, x, -z",
+    "x-y, -y, -z",
+    "-x, -x+y, -z",
+    "-y, -x, -z+1/2",
+    "-x+y, y, -z+1/2",
+    "x, x-y, -z+1/2",
+    "-x, -y, -z",
+    "y, -x+y, -z",
+    "x-y, x, -z",
+    "x, y, -z+1/2",
+    "-y, x-y, -z+1/2",
+    "-x+y, -x, -z+1/2",
+    "-y, -x, z",
+    "-x+y, y, z",
+    "x, x-y, z",
+    "y, x, z+1/2",
+    "x-y, -y, z+1/2",
+    "-x, -x+y, z+1/2",
+]
+
+
+def test_symmetry_perturbed_centered_cells_no_supergroup_coset_drop() -> None:
+    """Important #6: Perturbed tI (#139, #141) and mS (#12) cells must never leak centered 2x non-primitive cells."""
+    import spglib
+
+    # 1. Perturbed I4/mmm (#139) conventional cell
+    a139, c139 = 4.0, 10.0
+    lat139 = [[a139, 0.0, 0.0], [0.0, a139, 0.0], [0.0, 0.0, c139]]
+    sites139 = [
+        {"abc": [0.0, 0.0, 0.0], "species": {22: 1.0}},
+        {"abc": [0.5, 0.5, 0.5], "species": {22: 1.0}},
+        {"abc": [0.0, 0.0, 0.20], "species": {8: 1.0}},
+        {"abc": [0.0, 0.0, 0.80], "species": {8: 1.0}},
+        {"abc": [0.5, 0.5, 0.70], "species": {8: 1.0}},
+        {"abc": [0.5, 0.5, 0.30], "species": {8: 1.0}},
+    ]
+
+    # 2. Perturbed I4_1/amd (#141, Anatase) conventional cell
+    a141, c141, u141 = 3.785, 9.514, 0.208
+    lat141 = [[a141, 0.0, 0.0], [0.0, a141, 0.0], [0.0, 0.0, c141]]
+    ti141 = [[0.0, 0.0, 0.0], [0.0, 0.5, 0.25], [0.5, 0.5, 0.5], [0.5, 0.0, 0.75]]
+    o141_half = [
+        [0.0, 0.0, u141],
+        [0.0, 0.5, u141 + 0.25],
+        [0.5, 0.0, 0.75 - u141],
+        [0.5, 0.5, 0.5 - u141],
+    ]
+    o141 = o141_half + [[(x + 0.5) % 1.0, (y + 0.5) % 1.0, (z + 0.5) % 1.0] for x, y, z in o141_half]
+    sites141 = [{"abc": p, "species": {22: 1.0}} for p in ti141] + [{"abc": p, "species": {8: 1.0}} for p in o141]
+
+    # 3. Perturbed C2/m (#12) conventional cell
+    a12, b12, c12, beta12 = 5.2, 3.1, 4.8, math.radians(110.0)
+    lat12 = [[a12, 0.0, 0.0], [0.0, b12, 0.0], [c12 * math.cos(beta12), 0.0, c12 * math.sin(beta12)]]
+    sites12 = [
+        {"abc": [0.0, 0.0, 0.0], "species": {29: 1.0}},
+        {"abc": [0.5, 0.5, 0.0], "species": {29: 1.0}},
+        {"abc": [0.25, 0.0, 0.20], "species": {8: 1.0}},
+        {"abc": [0.75, 0.0, 0.80], "species": {8: 1.0}},
+        {"abc": [0.75, 0.5, 0.20], "species": {8: 1.0}},
+        {"abc": [0.25, 0.5, 0.80], "species": {8: 1.0}},
+    ]
+
+    rng = np.random.default_rng(123)
+    for expected_sg_small, base_lat, base_sites in (
+        (139, lat139, sites139),
+        (141, lat141, sites141),
+        (12, lat12, sites12),
+    ):
+        for trial in range(45):
+            # Trial 0 uses small noise (must recover exact centered supergroup primitive cell);
+            # subsequent trials sweep across the symprec=1e-2 boundary where double-1e-2 used to break.
+            eps = 5e-4 if trial == 0 else float(rng.uniform(0.002, 0.015))
+            l_pert = np.asarray(base_lat, dtype=np.float64) + rng.normal(0.0, eps * 0.4, size=(3, 3))
+            s_pert = [
+                {
+                    "abc": (np.asarray(s["abc"], dtype=np.float64) + rng.normal(0.0, eps * 0.15, size=3)).tolist(),
+                    "species": s["species"],
+                }
+                for s in base_sites
+            ]
+            parsed = parse_raw_crystal(_raw({"lattice": l_pert.tolist(), "sites": s_pert}, fmt="lattice_sites"))
+            sym = standardize_crystal_symmetry(parsed)
+            if trial == 0:
+                assert sym["sg_number"] == expected_sg_small
+                assert sym["num_sites_prim"] == len(base_sites) // 2
+
+            vt, _ = _quantize_virtual_species(sym["site_species_occ"], digits=3)
+            frac_np = np.asarray(sym["frac_coords"], dtype=np.float64)
+            ds_tight = spglib.get_symmetry_dataset(
+                (sym["lattice_prim"], frac_np, vt),
+                symprec=1e-5,
+                angle_tolerance=-1.0,
+            )
+            assert ds_tight is not None
+            assert int(ds_tight.number) == sym["sg_number"]
+            rots_tight = np.asarray(ds_tight.rotations, dtype=np.int64)
+            uniq_rots = {rots_tight[g].tobytes() for g in range(int(rots_tight.shape[0]))}
+            assert len(uniq_rots) == int(rots_tight.shape[0]), "non-primitive centering coset duplication detected!"
+
+            prim_recheck = spglib.standardize_cell(
+                (sym["lattice_prim"], frac_np, vt),
+                to_primitive=True,
+                no_idealize=True,
+                symprec=1e-5,
+                angle_tolerance=-1.0,
+            )
+            assert prim_recheck is not None
+            assert len(prim_recheck[2]) == sym["num_sites_prim"]
+
+
+def test_parse_cif_4dp_hexagonal_large_cell_special_positions_and_author_apostrophe() -> None:
+    """Important #7: 4-dp (0.3333, 0.6667, 0.25) in a=12.8 A P6_3/mmc snaps to (1/3, 2/3) & 'O'Keeffe, M.' parses."""
+    cif = f"""
+data_HexLargeCell4dp
+_symmetry_space_group_name_H-M   'P 63/m m c'
+_symmetry_Int_Tables_number      194
+_cell_length_a                   12.8000
+_cell_length_b                   12.8000
+_cell_length_c                   6.4000
+_cell_angle_alpha                90
+_cell_angle_beta                 90
+_cell_angle_gamma                120
+_diffrn_ambient_temperature      298
+_journal_paper_doi               '10.1107/S2052520620000001'
+loop_
+ _publ_author_name
+ _publ_author_address
+  'O'Keeffe, M.'   'Department of Chemistry, Arizona State University'  # senior author with apostrophe
+  'Yaghi, O. M.'   "University of California, Berkeley"
+{_symop_loop_str(P63MMC_24_SYMOPS)}
+loop_
+ _atom_site_label
+ _atom_site_type_symbol
+ _atom_site_fract_x
+ _atom_site_fract_y
+ _atom_site_fract_z
+ _atom_site_occupancy
+  Zr1  Zr4+  0.0000  0.0000  0.0000  1.000
+  Si1  Si4+  0.3333  0.6667  0.2500  1.000
+  Ba1  Ba2+  0.3333  0.6667  0.7500  0.600
+  Sr1  Sr2+  0.3333  0.66665 0.7500  0.400
+  O1   O2-   0.1667  0.3334  0.2500  1.000
+"""
+    raw = _raw(
+        cif,
+        fmt="cif",
+        source="cod",
+        source_record_id="cod-hex-4dp",
+        method="exp_xrd",
+        functional="exp",
+        e_tot_raw_eV_per_atom=None,
+        e_form_raw_eV_per_atom=None,
+    )
+    parsed = parse_raw_crystal(raw)
+    # 2a (Zr: 2) + 2c (Si: 2) + 2d split (Ba/Sr: 2) + 6h (O: 6) = 12 sites in primitive hP cell
+    assert len(parsed.frac_coords) == 12
+    assert "split_site_merged" in parsed.flags
+
+    # Verify Si 2c orbit coordinates snapped cleanly back to (1/3, 2/3, 0.25) and (2/3, 1/3, 0.75)
+    si_coords = sorted(
+        fc
+        for fc, occ in zip(parsed.frac_coords, parsed.site_species_occ, strict=True)
+        if occ[0][0] == 14
+    )
+    assert len(si_coords) == 2
+    assert si_coords[0] == pytest.approx((1.0 / 3.0, 2.0 / 3.0, 0.25), abs=1e-6)
+    assert si_coords[1] == pytest.approx((2.0 / 3.0, 1.0 / 3.0, 0.75), abs=1e-6)
+
+    std, rej = validate_and_standardize(raw)
+    assert rej is None and std is not None
+    assert std.sg_number == 194
+    assert std.num_sites_prim == 12
+
+
+def test_upstream_dup_keys_dict_primary_record_id_and_set_compat() -> None:
+    """Minor #11: seen_keys dict records primary_record_id in detail, while set remains backward-compatible."""
+    valid_nacl = {
+        "lattice": [[4.0, 0, 0], [0, 4.0, 0], [0, 0, 4.0]],
+        "sites": [
+            {"abc": [0.0, 0.0, 0.0], "species": {11: 1.0}},
+            {"abc": [0.5, 0.5, 0.5], "species": {17: 1.0}},
+        ],
+    }
+    seen_dict: dict[str, str] = {}
+    rec1, rej1 = validate_and_standardize(
+        _raw(valid_nacl, fmt="lattice_sites", source="mp2020", source_record_id="mp-100"),
+        seen_keys=seen_dict,
+    )
+    assert rec1 is not None and rej1 is None
+    id_k, geom_k = compute_upstream_dup_keys(rec1)
+    assert seen_dict[id_k] == rec1.record_id
+    assert seen_dict[geom_k] == rec1.record_id
+    expected_primary = make_record_id("mp2020", "mp-100")
+    assert rec1.record_id == expected_primary
+
+    # Same record_id -> detail includes primary_record_id
+    _, rej_id = validate_and_standardize(
+        _raw(valid_nacl, fmt="lattice_sites", source="mp2020", source_record_id="mp-100"),
+        seen_keys=seen_dict,
+    )
+    assert rej_id is not None and rej_id.reject_code == "exact_upstream_duplicate"
+    assert f"primary_record_id={expected_primary}" in rej_id.detail
+
+    # Different record_id, identical canonical geometry + energy -> detail includes primary_record_id
+    _, rej_geom = validate_and_standardize(
+        _raw(valid_nacl, fmt="lattice_sites", source="mp2020", source_record_id="mp-101"),
+        seen_keys=seen_dict,
+    )
+    assert rej_geom is not None and rej_geom.reject_code == "exact_upstream_duplicate"
+    assert f"primary_record_id={expected_primary}" in rej_geom.detail
+
 

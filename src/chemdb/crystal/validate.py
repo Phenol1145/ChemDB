@@ -201,6 +201,81 @@ def _canonical_coord_occ_hash(
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def compute_upstream_dup_keys(rec: StandardizedCrystal) -> tuple[str, str]:
+    """Compute Stage-1 rule #9 ``(id_key, geom_key)`` for exact upstream duplicate detection."""
+    id_key = f"id|{rec.source}|{rec.source_record_id}"
+    coord_occ_hash = _canonical_coord_occ_hash(rec.gram_6, rec.frac_coords, rec.site_species_occ)
+    e_ref = rec.e_form_raw_eV_per_atom if rec.e_form_raw_eV_per_atom is not None else rec.e_tot_raw_eV_per_atom
+    if e_ref is None:
+        e_str = "none"
+    else:
+        r_e = round(float(e_ref), 4)
+        e_str = f"{0.0 if abs(r_e) < 1e-9 else r_e:.4f}"
+    geom_key = f"geom|{rec.source}|{rec.formula_key_6dp}|{rec.sg_number}|{coord_occ_hash}|{e_str}"
+    return id_key, geom_key
+
+
+def check_or_register_upstream_duplicate(
+    rec: StandardizedCrystal,
+    seen_keys: dict[str, str] | set[str],
+    *,
+    source: str | None = None,
+    source_record_id: str | None = None,
+    formula_raw: str = "",
+    sha256: str | None = None,
+) -> CrystalReject | None:
+    """Check ``rec`` against ``seen_keys`` (Stage-1 rule #9); return ``CrystalReject`` on hit else register."""
+    src = rec.source if source is None else source
+    src_rec_id = rec.source_record_id if source_record_id is None else source_record_id
+    sha = rec.sha256 if sha256 is None else sha256
+    id_key, geom_key = compute_upstream_dup_keys(rec)
+
+    if id_key in seen_keys:
+        if isinstance(seen_keys, dict):
+            primary_id = seen_keys[id_key]
+            detail = (
+                f"duplicate of primary_record_id={primary_id} "
+                f"for (source, source_record_id)=({src}, {src_rec_id})"
+            )
+        else:
+            detail = f"duplicate (source, source_record_id)=({src}, {src_rec_id})"
+        return CrystalReject(
+            source=src,
+            source_record_id=src_rec_id,
+            formula_raw=formula_raw or rec.formula,
+            reject_code="exact_upstream_duplicate",
+            detail=detail,
+            sha256=sha,
+        )
+
+    if geom_key in seen_keys:
+        coord_occ_hash = geom_key.split("|")[4]
+        if isinstance(seen_keys, dict):
+            primary_id = seen_keys[geom_key]
+            detail = (
+                f"duplicate of primary_record_id={primary_id} "
+                f"for canonical structure {coord_occ_hash} in source {src}"
+            )
+        else:
+            detail = f"duplicate canonical structure {coord_occ_hash} in source {src}"
+        return CrystalReject(
+            source=src,
+            source_record_id=src_rec_id,
+            formula_raw=formula_raw or rec.formula,
+            reject_code="exact_upstream_duplicate",
+            detail=detail,
+            sha256=sha,
+        )
+
+    if isinstance(seen_keys, dict):
+        seen_keys[id_key] = rec.record_id
+        seen_keys[geom_key] = rec.record_id
+    else:
+        seen_keys.add(id_key)
+        seen_keys.add(geom_key)
+    return None
+
+
 def _reject(raw: RawCrystalInput, code: str, detail: str, formula_fallback: str = "") -> tuple[None, CrystalReject]:
     return (
         None,
@@ -218,7 +293,7 @@ def _reject(raw: RawCrystalInput, code: str, detail: str, formula_fallback: str 
 def validate_and_standardize(
     raw: RawCrystalInput,
     allow_local_unlicensed: bool = False,
-    seen_keys: set[str] | None = None,
+    seen_keys: dict[str, str] | set[str] | None = None,
 ) -> tuple[StandardizedCrystal | None, CrystalReject | None]:
     """Execute Stage-1 9-code priority validation and Stage-2 978-symmetry primitive standardization."""
     # 1. unverified_license
@@ -317,35 +392,6 @@ def validate_and_standardize(
     gram_6: tuple[float, float, float, float, float, float] = sym["gram_6"]
     frac_coords_prim: list[tuple[float, float, float]] = sym["frac_coords"]
 
-    # 9. exact_upstream_duplicate
-    if seen_keys is not None:
-        id_key = f"id|{raw.source}|{raw.source_record_id}"
-        coord_occ_hash = _canonical_coord_occ_hash(gram_6, frac_coords_prim, prim_site_occ)
-        e_ref = raw.e_form_raw_eV_per_atom if raw.e_form_raw_eV_per_atom is not None else raw.e_tot_raw_eV_per_atom
-        if e_ref is None:
-            e_str = "none"
-        else:
-            r_e = round(float(e_ref), 4)
-            e_str = f"{0.0 if abs(r_e) < 1e-9 else r_e:.4f}"
-        geom_key = f"geom|{raw.source}|{formula_key_6dp}|{sg_number}|{coord_occ_hash}|{e_str}"
-
-        if id_key in seen_keys:
-            return _reject(
-                raw,
-                "exact_upstream_duplicate",
-                f"duplicate (source, source_record_id)=({raw.source}, {raw.source_record_id})",
-                formula_fallback=prim_metrics["formula"],
-            )
-        if geom_key in seen_keys:
-            return _reject(
-                raw,
-                "exact_upstream_duplicate",
-                f"duplicate canonical structure {coord_occ_hash} in source {raw.source}",
-                formula_fallback=prim_metrics["formula"],
-            )
-        seen_keys.add(id_key)
-        seen_keys.add(geom_key)
-
     # Combine soft flags preserving insertion order
     merged_flags: list[str] = []
     for fl in (*parsed.flags, *sym["flags"]):
@@ -415,4 +461,18 @@ def validate_and_standardize(
         split_id=0,
         sg_number_coarse=int(sym["sg_number_coarse"]),
     )
+
+    # 9. exact_upstream_duplicate
+    if seen_keys is not None:
+        dup_rej = check_or_register_upstream_duplicate(
+            record,
+            seen_keys,
+            source=raw.source,
+            source_record_id=raw.source_record_id,
+            formula_raw=raw.formula_raw,
+            sha256=raw.sha256,
+        )
+        if dup_rej is not None:
+            return (None, dup_rej)
+
     return (record, None)

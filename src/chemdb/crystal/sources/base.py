@@ -59,6 +59,26 @@ _SINGLE_RECORD_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_PANDAS_META_COLUMN_KEYS: frozenset[str] = frozenset(
+    {
+        "material_id",
+        "mat_id",
+        "entry_id",
+        "formula_from_cse",
+        "formula",
+        "pretty_formula",
+        "reduced_formula",
+        "id",
+        "jid",
+        "band_gap",
+        "bandgap_pbe",
+        "band_gap_pbe",
+        "e_form_per_atom_mp2020_corrected",
+    }
+)
+_PANDAS_HEAVY_ENTRY_KEYS: frozenset[str] = frozenset({"entry", "computed_structure_entry", "cse", "structure"})
+_PANDAS_SKIP_HEAVY_KEYS: frozenset[str] = frozenset({"initial_structure"})
+
 
 @dataclass(frozen=True)
 class CrystalSource:
@@ -142,13 +162,36 @@ def fetch_crystal_source(
                 tmp = dest.with_suffix(dest.suffix + ".part")
                 req = urllib.request.Request(rf.url, headers={"User-Agent": "chemdb/0.2"})
                 hasher = hashlib.sha256()
-                with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out_fh:  # noqa: S310
-                    while True:
-                        chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        hasher.update(chunk)
-                        out_fh.write(chunk)
+                bytes_written = 0
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out_fh:  # noqa: S310
+                        status_raw = getattr(resp, "status", 200)
+                        status = 200 if status_raw is None else int(status_raw)
+                        resp_headers = getattr(resp, "headers", None)
+                        waf_action: Any = None
+                        if isinstance(resp_headers, dict):
+                            waf_action = {str(k).lower(): v for k, v in resp_headers.items()}.get("x-amzn-waf-action")
+                        elif resp_headers is not None and hasattr(resp_headers, "get"):
+                            waf_action = resp_headers.get("x-amzn-waf-action")
+                        if status not in (200, 206) or waf_action:
+                            raise RuntimeError(
+                                f"Upstream HTTP/WAF challenge error for {rf.url}: status={status}"
+                            )
+                        while True:
+                            chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            bytes_written += len(chunk)
+                            hasher.update(chunk)
+                            out_fh.write(chunk)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+
+                if bytes_written == 0:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(f"Downloaded empty 0-byte file from {rf.url}")
+
                 digest = hasher.hexdigest()
                 if rf.sha256 and digest != rf.sha256:
                     tmp.unlink(missing_ok=True)
@@ -406,10 +449,71 @@ def iter_json_stream(fp: TextIO, chunk_size: int = DOWNLOAD_CHUNK_BYTES) -> Iter
             is_first_top_object = False
             continue
 
-        # Case 3: pandas orient="columns" {"computed_structure_entry": {"wbm-1-1": {...}}}
-        if is_first_top_object and key1 in ("entry", "computed_structure_entry", "cse") and val_ch == "{":
-            yield from reader.iter_object_pairs()
-            _drain_remaining_object_fields(reader)
+        # Case 3: multi-column or single-column pandas orient="columns"
+        # e.g. {"material_id": {"0": "mp-23155"}, "entry": {"0": {...}}}
+        # or {"material_id": {"0": "wbm-1-1"}, "formula_from_cse": {"0": "Ac6 U2"}, "computed_structure_entry": ...}
+        if (
+            is_first_top_object
+            and val_ch == "{"
+            and (key1 in _PANDAS_META_COLUMN_KEYS or key1 in ("entry", "computed_structure_entry", "cse"))
+        ):
+            meta_cols: dict[str, dict[str, Any]] = {}
+            yielded_heavy = False
+            cur_col: str | None = key1
+
+            while cur_col is not None:
+                col_val_ch = reader.skip_ws()
+                if cur_col in _PANDAS_HEAVY_ENTRY_KEYS and col_val_ch == "{":
+                    yielded_heavy = True
+                    for row_key, entry_val in reader.iter_object_pairs():
+                        if isinstance(entry_val, dict):
+                            entry_obj = dict(entry_val)
+                            entry_obj["_row_key"] = row_key
+                            for mcol, mdict in meta_cols.items():
+                                if row_key in mdict and mdict[row_key] is not None:
+                                    entry_obj.setdefault(mcol, mdict[row_key])
+                            out_id = str(
+                                meta_cols.get("material_id", {}).get(row_key)
+                                or entry_obj.get("material_id")
+                                or row_key
+                            )
+                            yield out_id, entry_obj
+                        else:
+                            out_id = str(meta_cols.get("material_id", {}).get(row_key) or row_key)
+                            yield out_id, entry_val
+                    _drain_remaining_object_fields(reader)
+                    return
+
+                if cur_col in _PANDAS_SKIP_HEAVY_KEYS:
+                    _skip_json_value(reader)
+                elif col_val_ch == "{":
+                    parsed_col = reader.decode_value()
+                    if isinstance(parsed_col, dict):
+                        meta_cols[cur_col] = {str(k): v for k, v in parsed_col.items()}
+                else:
+                    _skip_json_value(reader)
+
+                sep = reader.skip_ws()
+                if sep == ",":
+                    reader.consume_char(",")
+                    if reader.skip_ws() == "}":
+                        reader.consume_char("}")
+                        cur_col = None
+                    else:
+                        cur_col = str(reader.decode_value())
+                        reader.consume_char(":")
+                elif sep == "}":
+                    reader.consume_char("}")
+                    cur_col = None
+                else:
+                    raise ValueError(f"Unexpected token {sep!r} in pandas orient='columns' JSON object")
+
+            if not yielded_heavy and meta_cols:
+                first_col = next(iter(meta_cols.values()))
+                for row_key in first_col:
+                    row_obj: dict[str, Any] = {mcol: mdict.get(row_key) for mcol, mdict in meta_cols.items()}
+                    row_obj["_row_key"] = row_key
+                    yield str(row_obj.get("material_id") or row_key), row_obj
             return
 
         # Case 4: Dict-of-dicts keyed by material ID {"mp-5229": {...}, ...}
@@ -421,6 +525,18 @@ def iter_json_stream(fp: TextIO, chunk_size: int = DOWNLOAD_CHUNK_BYTES) -> Iter
         record_obj = dict(reader.iter_object_pairs(first_key=key1))
         yield None, record_obj
         is_first_top_object = False
+
+
+def _skip_json_value(reader: _JsonChunkReader) -> None:
+    ch = reader.skip_ws()
+    if ch == "{":
+        for _, _ in reader.iter_object_pairs():
+            pass
+    elif ch == "[":
+        for _ in reader.iter_array_items():
+            pass
+    else:
+        _ = reader.decode_value()
 
 
 def _drain_remaining_object_fields(reader: _JsonChunkReader) -> None:
@@ -436,7 +552,7 @@ def _drain_remaining_object_fields(reader: _JsonChunkReader) -> None:
                 return
             _ = reader.decode_value()
             reader.consume_char(":")
-            _ = reader.decode_value()
+            _skip_json_value(reader)
         else:
             raise ValueError(f"Unexpected token {sep!r} while draining JSON object")
 

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import platform
+from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,7 +39,11 @@ from .sources import (
 )
 from .splits import assign_zero_leakage_splits, audit_zero_leakage
 from .types import CrystalReject, RawCrystalInput, StandardizedCrystal
-from .validate import validate_and_standardize
+from .validate import (
+    check_or_register_upstream_duplicate,
+    compute_upstream_dup_keys,
+    validate_and_standardize,
+)
 
 
 @dataclass
@@ -56,31 +60,6 @@ class CrystalBuildResult:
     split_stats: dict[str, object]
     csr_stats: dict[str, int] | None
     report: str
-
-
-def _canonical_dup_keys(rec: StandardizedCrystal) -> tuple[str, str]:
-    """Compute exact upstream duplicate keys matching Stage-1 rule #9 in deterministic stream order."""
-    id_key = f"id|{rec.source}|{rec.source_record_id}"
-    g_part = ",".join(f"{0.0 if abs(v) < 1e-9 else round(v, 4):.4f}" for v in rec.gram_6)
-    sites_tokens: list[str] = []
-    for (fx, fy, fz), occ in zip(rec.frac_coords, rec.site_species_occ, strict=True):
-        c_tok = ",".join(
-            f"{0.0 if abs(c % 1.0) < 1e-6 or abs((c % 1.0) - 1.0) < 1e-6 else round(c % 1.0, 4):.4f}"
-            for c in (fx, fy, fz)
-        )
-        o_tok = ";".join(f"{z}:{round(p, 4):.4f}" for z, p in occ)
-        sites_tokens.append(f"{c_tok}[{o_tok}]")
-    sites_tokens.sort()
-    coord_occ_hash = hashlib.sha1(f"{g_part}||{'|'.join(sites_tokens)}".encode()).hexdigest()[:20]
-
-    e_ref = rec.e_form_raw_eV_per_atom if rec.e_form_raw_eV_per_atom is not None else rec.e_tot_raw_eV_per_atom
-    if e_ref is None:
-        e_str = "none"
-    else:
-        r_e = round(float(e_ref), 4)
-        e_str = f"{0.0 if abs(r_e) < 1e-9 else r_e:.4f}"
-    geom_key = f"geom|{rec.source}|{rec.formula_key_6dp}|{rec.sg_number}|{coord_occ_hash}|{e_str}"
-    return id_key, geom_key
 
 
 def _worker_validate_chunk(
@@ -114,16 +93,18 @@ def clean_raw_crystal_stream(
     """Run Stage-1 validation and Stage-2 symmetry standardization with exact row conservation."""
     accepted: list[StandardizedCrystal] = []
     rejected: list[CrystalReject] = []
-    seen_keys: set[str] = set()
+    seen_keys: dict[str, str] = {}
     raw_count = 0
 
     def _limited_iter() -> Iterator[RawCrystalInput]:
         nonlocal raw_count
+        if max_records is not None and max_records <= 0:
+            return
         for item in raw_iter:
-            if max_records is not None and raw_count >= max_records:
-                break
             raw_count += 1
             yield item
+            if max_records is not None and raw_count >= max_records:
+                break
 
     if workers <= 1:
         for raw in _limited_iter():
@@ -137,43 +118,47 @@ def clean_raw_crystal_stream(
             elif rej is not None:
                 rejected.append(rej)
     else:
+        _ = compute_upstream_dup_keys  # re-exported / invoked via check_or_register_upstream_duplicate
+        max_in_flight = max(1, workers * 2)
+        in_flight: deque[
+            tuple[
+                list[tuple[str, str, str, str]],
+                Future[list[tuple[StandardizedCrystal | None, CrystalReject | None]]],
+            ]
+        ] = deque()
+
+        def _drain_oldest() -> None:
+            slim_meta, fut = in_flight.popleft()
+            results = fut.result()
+            for (src, src_rec_id, raw_formula, sha), (rec, rej) in zip(slim_meta, results, strict=True):
+                if rej is not None:
+                    rejected.append(rej)
+                    continue
+                assert rec is not None
+                dup_rej = check_or_register_upstream_duplicate(
+                    rec,
+                    seen_keys,
+                    source=src,
+                    source_record_id=src_rec_id,
+                    formula_raw=raw_formula,
+                    sha256=sha,
+                )
+                if dup_rej is not None:
+                    rejected.append(dup_rej)
+                else:
+                    accepted.append(rec)
+
+        eff_chunk_size = max(1, chunk_size)
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            chunks = list(_chunked_iter(_limited_iter(), chunk_size))
-            futures = [pool.submit(_worker_validate_chunk, ch, allow_local_unlicensed) for ch in chunks]
-            for ch, fut in zip(chunks, futures, strict=True):
-                results = fut.result()
-                for raw, (rec, rej) in zip(ch, results, strict=True):
-                    if rej is not None:
-                        rejected.append(rej)
-                        continue
-                    assert rec is not None
-                    id_key, geom_key = _canonical_dup_keys(rec)
-                    if id_key in seen_keys:
-                        rejected.append(
-                            CrystalReject(
-                                source=raw.source,
-                                source_record_id=raw.source_record_id,
-                                formula_raw=raw.formula_raw or rec.formula,
-                                reject_code="exact_upstream_duplicate",
-                                detail=f"duplicate (source, source_record_id)=({raw.source}, {raw.source_record_id})",
-                                sha256=raw.sha256,
-                            )
-                        )
-                    elif geom_key in seen_keys:
-                        rejected.append(
-                            CrystalReject(
-                                source=raw.source,
-                                source_record_id=raw.source_record_id,
-                                formula_raw=raw.formula_raw or rec.formula,
-                                reject_code="exact_upstream_duplicate",
-                                detail=f"duplicate canonical structure in source {raw.source}",
-                                sha256=raw.sha256,
-                            )
-                        )
-                    else:
-                        seen_keys.add(id_key)
-                        seen_keys.add(geom_key)
-                        accepted.append(rec)
+            for ch in _chunked_iter(_limited_iter(), eff_chunk_size):
+                slim_meta = [(r.source, r.source_record_id, r.formula_raw, r.sha256) for r in ch]
+                fut = pool.submit(_worker_validate_chunk, ch, allow_local_unlicensed)
+                del ch
+                in_flight.append((slim_meta, fut))
+                if len(in_flight) >= max_in_flight:
+                    _drain_oldest()
+            while in_flight:
+                _drain_oldest()
 
     if len(accepted) + len(rejected) != raw_count:
         raise RuntimeError(

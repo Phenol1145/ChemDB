@@ -20,7 +20,7 @@ dependencies = ["pandas>=2.0"]
 
 [project.optional-dependencies]
 crystal = ["numpy>=1.24", "pyarrow>=14.0", "scipy>=1.10", "spglib>=2.3", "torch>=2.1", "pymatgen>=2024.1"]
-dev = ["pytest>=7.4", "ruff>=0.5", "numpy>=1.24", "pyarrow>=14.0", "scipy>=1.10", "spglib>=2.3", "torch>=2.1"]
+dev = ["pytest>=7.4", "ruff>=0.5", "numpy>=1.24", "pyarrow>=14.0", "scipy>=1.10", "spglib>=2.3", "torch>=2.1", "pymatgen>=2024.1"]
 
 [project.scripts]
 chemdb = "chemdb.cli:main"

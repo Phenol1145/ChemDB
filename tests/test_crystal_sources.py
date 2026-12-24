@@ -9,6 +9,7 @@ import io
 import json
 import sqlite3
 import tarfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -763,4 +764,479 @@ def test_iter_json_stream_small_chunk_boundaries_and_zero_metallic_floats(tmp_pa
     assert recs[0].e_form_raw_eV_per_atom == 0.0
     assert recs[0].band_gap_eV == 0.0
     assert "wbm_step_2" in recs[0].extra_flags
+
+
+def test_critical1_multicolumn_pandas_orient_columns_and_mp2020_gga_stripping(tmp_path: Path) -> None:
+    # 1. Real MP2020 multi-column Pandas orient="columns" JSON
+    mp_orient_cols = {
+        "material_id": {"0": "mp-23155", "1": "mp-9999"},
+        "entry": {
+            "0": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "mp-23155-GGA",
+                "energy": -35.0,
+                "structure": _sample_pmg_structure(),
+            },
+            "1": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "mp-9999-r2SCAN",
+                "energy": -40.0,
+                "structure": _sample_pmg_structure(3.88),
+            },
+        },
+    }
+    streamed_mp = list(iter_json_stream(io.StringIO(json.dumps(mp_orient_cols)), chunk_size=19))
+    assert len(streamed_mp) == 2
+    assert streamed_mp[0][0] == "mp-23155"
+    assert streamed_mp[0][1]["material_id"] == "mp-23155"
+    assert streamed_mp[0][1]["_row_key"] == "0"
+    assert streamed_mp[1][0] == "mp-9999"
+    assert streamed_mp[1][1]["entry_id"] == "mp-9999-r2SCAN"
+
+    # 2. Real WBM multi-column Pandas orient="columns" JSON with trailing heavy initial_structure
+    wbm_orient_cols = {
+        "material_id": {"0": "wbm-1-1", "1": "wbm-3-2"},
+        "formula_from_cse": {"0": "Ac6 U2", "1": "Sr Ti O3"},
+        "computed_structure_entry": {
+            "0": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "wbm-1-1",
+                "energy": -25.0,
+                "structure": _sample_pmg_structure(),
+            },
+            "1": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "wbm-3-2",
+                "energy": -30.0,
+                "structure": _sample_pmg_structure(3.92),
+            },
+        },
+        "initial_structure": {
+            "0": _sample_pmg_structure(4.10),
+            "1": _sample_pmg_structure(4.05),
+        },
+    }
+    streamed_wbm = list(iter_json_stream(io.StringIO(json.dumps(wbm_orient_cols)), chunk_size=23))
+    assert len(streamed_wbm) == 2
+    assert streamed_wbm[0][0] == "wbm-1-1"
+    assert streamed_wbm[0][1]["formula_from_cse"] == "Ac6 U2"
+    assert streamed_wbm[1][0] == "wbm-3-2"
+    assert streamed_wbm[1][1]["formula_from_cse"] == "Sr Ti O3"
+
+    # Also verify when initial_structure precedes computed_structure_entry in column order
+    wbm_initial_first = {
+        "material_id": wbm_orient_cols["material_id"],
+        "formula_from_cse": wbm_orient_cols["formula_from_cse"],
+        "initial_structure": wbm_orient_cols["initial_structure"],
+        "computed_structure_entry": wbm_orient_cols["computed_structure_entry"],
+    }
+    streamed_wbm2 = list(iter_json_stream(io.StringIO(json.dumps(wbm_initial_first)), chunk_size=23))
+    assert [k for k, _ in streamed_wbm2] == ["wbm-1-1", "wbm-3-2"]
+
+    # 3. Verify Case 4 (dict-of-dicts) and Case 5 (single JSON record) still work cleanly
+    case4 = {"mp-149": {"structure": _sample_pmg_structure(), "energy": -10.8}}
+    c4_items = list(iter_json_stream(io.StringIO(json.dumps(case4)), chunk_size=17))
+    assert len(c4_items) == 1
+    assert c4_items[0][0] == "mp-149"
+
+    case5_a = {"material_id": "mp-149", "structure": _sample_pmg_structure()}
+    c5a_items = list(iter_json_stream(io.StringIO(json.dumps(case5_a)), chunk_size=17))
+    assert len(c5a_items) == 1
+    assert c5a_items[0][1]["material_id"] == "mp-149"
+
+    case5_b = {"structure": _sample_pmg_structure(), "material_id": "mp-149"}
+    c5b_items = list(iter_json_stream(io.StringIO(json.dumps(case5_b)), chunk_size=17))
+    assert len(c5b_items) == 1
+    assert c5b_items[0][1]["material_id"] == "mp-149"
+
+    # 4. End-to-end iter_mp2020_records joining energies CSV by stripping -GGA / -GGA+U / -r2SCAN
+    mp_dir = tmp_path / "mp_real_cols"
+    mp_dir.mkdir()
+    mp_payload_with_unmapped_third = {
+        "material_id": {"0": "mp-23155", "1": "mp-9999"},
+        "entry": {
+            "0": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "mp-23155-GGA",
+                "energy": -35.0,
+                "structure": _sample_pmg_structure(),
+            },
+            "1": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "mp-9999-r2SCAN",
+                "energy": -40.0,
+                "structure": _sample_pmg_structure(3.88),
+            },
+            "2": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "mp-7777-GGA+U",
+                "energy": -30.0,
+                "structure": _sample_pmg_structure(3.95),
+            },
+        },
+    }
+    with gzip.open(mp_dir / "2023-02-07-mp-computed-structure-entries.json.gz", "wt", encoding="utf-8") as fh:
+        json.dump(mp_payload_with_unmapped_third, fh)
+
+    energies_csv = (
+        "material_id,formula,energy_per_atom,formation_energy_per_atom,e_above_hull,band_gap\n"
+        "mp-23155,SrTiO3,-7.412,-3.485,0.0,1.82\n"
+        "mp-9999,SrTiO3,-8.000,-3.510,0.0,2.15\n"
+        "mp-7777,SrTiO3,-6.200,-3.100,0.0,1.50\n"
+    )
+    with gzip.open(mp_dir / "2023-01-10-mp-energies.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(energies_csv)
+
+    mp_recs = {r.source_record_id: r for r in get_crystal_source("mp2020").iter_records(mp_dir)}
+    assert "mp-23155" in mp_recs
+    assert mp_recs["mp-23155"].functional == "PBE+U"
+    assert mp_recs["mp-23155"].e_form_raw_eV_per_atom == pytest.approx(-3.485)
+    assert mp_recs["mp-23155"].band_gap_eV == pytest.approx(1.82)
+
+    assert "mp-9999" in mp_recs
+    assert mp_recs["mp-9999"].functional == "r2SCAN"
+    assert mp_recs["mp-9999"].e_form_raw_eV_per_atom == pytest.approx(-3.510)
+
+    # Row "2" had no meta_cols["material_id"]["2"], so rec_id was "mp-7777-GGA+U" and still matched mp-7777!
+    rec_7777 = mp_recs.get("mp-7777") or mp_recs.get("mp-7777-GGA+U")
+    assert rec_7777 is not None
+    assert rec_7777.e_form_raw_eV_per_atom == pytest.approx(-3.100)
+    assert rec_7777.band_gap_eV == pytest.approx(1.50)
+
+
+def test_critical2_gnome_materialid_column_by_id_zip_and_formula_fallback(tmp_path: Path) -> None:
+    src = get_crystal_source("gnome")
+    assert src.files[1] == RemoteFile(
+        url="https://storage.googleapis.com/gdm_materials_discovery/gnome_data/by_id.zip",
+        filename="by_id.zip",
+    )
+
+    raw_dir = tmp_path / "gnome_real"
+    raw_dir.mkdir()
+    # Real GNoME stable_materials_summary.csv uses "MaterialId" (no space)
+    summary_csv = (
+        ",Composition,MaterialId,Reduced Formula,NSites,Corrected Energy,"
+        "Formation Energy Per Atom,Decomposition Energy Per Atom,Bandgap\n"
+        "0,Sr1Ti1O3,2d4e8a1b9c,O3SrTi,5,-37.25,-3.491,-0.012,1.84\n"
+        "1,Ba1Ti1O3,9f1c2b3a4d,BaO3Ti,5,-38.00,-3.550,-0.020,1.92\n"
+        "2,Si2,dup_poly_1,Si,2,-10.80,0.000,0.000,0.61\n"
+        "3,Si4,dup_poly_2,Si,4,-21.40,0.050,0.050,0.40\n"
+    )
+    (raw_dir / "stable_materials_summary.csv").write_text(summary_csv, encoding="utf-8")
+
+    with zipfile.ZipFile(raw_dir / "by_id.zip", "w") as zf:
+        zf.writestr("by_id/2d4e8a1b9c.CIF", SAMPLE_SRTIO3_CIF)
+    with zipfile.ZipFile(raw_dir / "by_reduced_formula.zip", "w") as zf:
+        # Unique reduced formula BaO3Ti joins cleanly; duplicate reduced formula Si does NOT ambiguously join!
+        zf.writestr("by_reduced_formula/BaO3Ti.CIF", SAMPLE_SRTIO3_CIF)
+        zf.writestr("by_reduced_formula/Si.CIF", SAMPLE_SRTIO3_CIF)
+
+    recs = {r.source_record_id: r for r in src.iter_records(raw_dir)}
+    assert "2d4e8a1b9c" in recs
+    assert recs["2d4e8a1b9c"].e_tot_raw_eV_per_atom == pytest.approx(-37.25 / 5.0)
+    assert recs["2d4e8a1b9c"].e_form_raw_eV_per_atom == pytest.approx(-3.491)
+    assert recs["2d4e8a1b9c"].band_gap_eV == pytest.approx(1.84)
+
+    assert "9f1c2b3a4d" in recs
+    assert recs["9f1c2b3a4d"].e_tot_raw_eV_per_atom == pytest.approx(-38.00 / 5.0)
+    assert recs["9f1c2b3a4d"].e_form_raw_eV_per_atom == pytest.approx(-3.550)
+    assert recs["9f1c2b3a4d"].band_gap_eV == pytest.approx(1.92)
+
+    # Non-unique reduced formula "Si" keeps stem "Si" without falsely attributing dup_poly_1/2 energies
+    assert "Si" in recs
+    assert recs["Si"].e_form_raw_eV_per_atom is None
+
+
+def test_critical3_jarvis_38521619_and_fetch_waf_and_zero_byte_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jarvis = get_crystal_source("jarvis_dft")
+    assert jarvis.files == (
+        RemoteFile(
+            url="https://ndownloader.figshare.com/files/38521619",
+            filename="jdft_3d-12-12-2022.json.zip",
+        ),
+    )
+
+    test_src = CrystalSource(
+        name="waf_test",
+        tier="tier1_equilibrium",
+        title="WAF Test",
+        homepage="https://example.org",
+        license="CC0-1.0",
+        citation="Test",
+        doi="10.0/test",
+        upstream_version="v1",
+        redistributable=True,
+        files=(RemoteFile(url="https://ndownloader.figshare.com/files/38521619", filename="test.zip"),),
+        iter_records=lambda p: iter(()),
+    )
+
+    class MockHttpResp:
+        def __init__(self, data: bytes, status: int = 200, headers: dict[str, str] | None = None) -> None:
+            self._buf = io.BytesIO(data)
+            self.status = status
+            self.headers = headers or {}
+
+        def read(self, size: int | None = None) -> bytes:
+            return self._buf.read(size)
+
+        def __enter__(self) -> MockHttpResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    # 1. HTTP 202 / AWS WAF challenge header must raise RuntimeError and clean up .part
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=120.0: MockHttpResp(b"", status=202, headers={"x-amzn-waf-action": "challenge"}),
+    )
+    with pytest.raises(RuntimeError, match="Upstream HTTP/WAF challenge error"):
+        fetch_crystal_source(test_src, tmp_path, force=True)
+    assert not list((tmp_path / "crystal" / "waf_test").glob("*.part"))
+
+    # 2. HTTP 200 with x-amzn-waf-action header must also raise RuntimeError
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=120.0: MockHttpResp(b"html challenge", status=200, headers={"x-amzn-waf-action": "block"}),
+    )
+    with pytest.raises(RuntimeError, match="Upstream HTTP/WAF challenge error"):
+        fetch_crystal_source(test_src, tmp_path, force=True)
+    assert not list((tmp_path / "crystal" / "waf_test").glob("*.part"))
+
+    # 3. HTTP 200 with 0-byte body must raise RuntimeError and clean up .part
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=120.0: MockHttpResp(b"", status=200, headers={}),
+    )
+    with pytest.raises(RuntimeError, match="Downloaded empty 0-byte file"):
+        fetch_crystal_source(test_src, tmp_path, force=True)
+    assert not list((tmp_path / "crystal" / "waf_test").glob("*.part"))
+
+
+def test_critical4_and_imp10_mc3d_mcloud_alexandria_shards_and_wbm_bandgap_pbe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chemdb.crystal.sources import tier1
+
+    # 1. MC3D _mcloud_* fields + custom_fetcher env var & transient HTTP retry
+    mc3d = get_crystal_source("mc3d")
+    assert mc3d.custom_fetcher is not None
+
+    mc3d_page = {
+        "data": [
+            {
+                "id": "1042",
+                "type": "structures",
+                "attributes": {
+                    "_mcloud_mc3d_id": "mc3d-74821",
+                    "_mcloud_total_energy": -36.0,  # 5 physical sites -> -7.2 eV/atom
+                    "_mcloud_total_magnetization": -1.60,  # abs(-1.60) / 64.0 = 0.025
+                    "chemical_formula_descriptive": "SrTiO3",
+                    "lattice_vectors": [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
+                    "cartesian_site_positions": [
+                        [0.0, 0.0, 0.0],
+                        [2.0, 2.0, 2.0],
+                        [2.0, 2.0, 0.0],
+                        [2.0, 0.0, 2.0],
+                        [0.0, 2.0, 2.0],
+                    ],
+                    "species_at_sites": ["Sr", "Ti", "O", "O", "O"],
+                },
+            },
+            {
+                "id": "1043",
+                "type": "structures",
+                "attributes": {
+                    "_mcloud_mc3d_id": "mc3d-74822",
+                    "_mcloud_total_energy": -20.0,
+                    "chemical_formula_descriptive": "SrTiO3",
+                    "lattice_vectors": [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
+                    "cartesian_site_positions": [[0.0, 0.0, 0.0]],
+                    "species_at_sites": ["Sr"],
+                },
+            },
+        ],
+        "links": {"next": None},
+    }
+    mc3d_calls = 0
+
+    class _McResp:
+        def __init__(self, payload: dict) -> None:
+            self._b = io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+        def read(self, sz: int | None = None) -> bytes:
+            return self._b.read(sz)
+
+        def __enter__(self) -> _McResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    def flaky_mc3d_urlopen(req: urllib.request.Request, timeout: float = 120.0) -> _McResp:
+        nonlocal mc3d_calls
+        mc3d_calls += 1
+        if mc3d_calls == 1:
+            raise urllib.error.URLError("transient connection reset")
+        return _McResp(mc3d_page)
+
+    monkeypatch.setattr(urllib.request, "urlopen", flaky_mc3d_urlopen)
+    monkeypatch.setenv("CHEMDB_MC3D_MAX_RECORDS", "1")
+    fetched_paths = fetch_crystal_source(mc3d, tmp_path / "mc3d_root", force=True)
+    assert len(fetched_paths) == 1
+    assert mc3d_calls == 2
+    mc3d_recs = list(mc3d.iter_records(mc3d.raw_dir(tmp_path / "mc3d_root")))
+    assert len(mc3d_recs) == 1
+    assert mc3d_recs[0].source_record_id == "mc3d-74821"
+    assert mc3d_recs[0].e_tot_raw_eV_per_atom == pytest.approx(-36.0 / 5.0)
+    assert mc3d_recs[0].mag_density == pytest.approx(1.60 / 64.0)
+
+    # 2. Alexandria Bochum ICAMS shards + get_alexandria_shard_files + reduced_formula priority
+    alex = get_crystal_source("alexandria")
+    assert [rf.filename for rf in alex.files] == [
+        "alexandria_000.json.bz2",
+        "alexandria_001.json.bz2",
+        "alexandria_002.json.bz2",
+        "alexandria_ps_000.json.bz2",
+    ]
+    assert alex.files[0].url == "https://alexandria.icams.rub.de/data/pbe/2023.12.29/alexandria_000.json.bz2"
+    assert alex.files[3].url == "https://alexandria.icams.rub.de/data/pbesol/alexandria_ps_000.json.bz2"
+
+    assert hasattr(tier1, "get_alexandria_shard_files")
+    monkeypatch.setenv("CHEMDB_ALEXANDRIA_PBE_SHARDS", "5")
+    five_shards = tier1.get_alexandria_shard_files()
+    assert len(five_shards) == 6  # 5 PBE + 1 PBEsol
+    assert five_shards[4].filename == "alexandria_004.json.bz2"
+    all_shards = tier1.get_alexandria_shard_files(99)
+    assert len(all_shards) == 46  # clamped to 45 PBE + 1 PBEsol
+
+    alex_csv_dir = tmp_path / "alex_reduced_formula"
+    alex_csv_dir.mkdir()
+    csv_text = (
+        "material_id,reduced_formula,chemical_system,formation_energy_per_atom,dft_band_gap,cif\n"
+        f'agm000999,SrTiO3,O-Sr-Ti,-3.42,1.79,"{SAMPLE_SRTIO3_CIF}"\n'
+    )
+    with zipfile.ZipFile(alex_csv_dir / "alex_mp_20.zip", "w") as zf:
+        zf.writestr("train.csv", csv_text)
+    alex_recs = list(alex.iter_records(alex_csv_dir))
+    assert len(alex_recs) == 1
+    assert alex_recs[0].formula_raw == "SrTiO3"
+
+    # 3. WBM bandgap_pbe (without underscore) & formula_from_cse
+    wbm = get_crystal_source("wbm")
+    wbm_dir = tmp_path / "wbm_real"
+    wbm_dir.mkdir()
+    wbm_cols_json = {
+        "material_id": {"0": "wbm-2-500"},
+        "formula_from_cse": {"0": "Ac6 U2"},
+        "computed_structure_entry": {
+            "0": {
+                "@class": "ComputedStructureEntry",
+                "entry_id": "wbm-2-500",
+                "energy": -40.0,
+                "structure": _sample_pmg_structure(),
+            }
+        },
+    }
+    with bz2.open(wbm_dir / "2022-10-19-wbm-computed-structure-entries.json.bz2", "wt", encoding="utf-8") as fh:
+        json.dump(wbm_cols_json, fh)
+    # Real WBM summary uses bandgap_pbe (no underscore between band and gap)
+    wbm_sum_csv = (
+        "material_id,uncorrected_energy,e_form_per_atom_mp2020_corrected,bandgap_pbe\n"
+        "wbm-2-500,-40.0,-3.22,1.64\n"
+    )
+    with gzip.open(wbm_dir / "2023-12-13-wbm-summary.csv.gz", "wt", encoding="utf-8") as fh:
+        fh.write(wbm_sum_csv)
+
+    wbm_recs = list(wbm.iter_records(wbm_dir))
+    assert len(wbm_recs) == 1
+    assert wbm_recs[0].source_record_id == "wbm-2-500"
+    assert wbm_recs[0].formula_raw == "Ac6 U2"
+    assert wbm_recs[0].band_gap_eV == pytest.approx(1.64)
+
+
+def test_important8_cod_concurrent_retried_h_preserving_fetcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cod = get_crystal_source("cod")
+    assert cod.custom_fetcher is not None
+
+    seen_queries: list[str] = []
+    cif_attempts: dict[str, int] = {}
+
+    hydride_cif = SAMPLE_DISORDERED_COD_CIF.replace("1512124", "1000001").replace(
+        "Ba0.7 Sr0.3 Ti O3", "Li B H4"
+    )
+    carbonate_cif = SAMPLE_DISORDERED_COD_CIF.replace("1512124", "2000002").replace(
+        "Ba0.7 Sr0.3 Ti O3", "Ca C O3"
+    )
+
+    class _CodResp:
+        def __init__(self, data: bytes) -> None:
+            self._b = io.BytesIO(data)
+            self.status = 200
+            self.headers: dict[str, str] = {}
+
+        def read(self, sz: int | None = None) -> bytes:
+            return self._b.read(sz)
+
+        def __enter__(self) -> _CodResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    def fake_cod_urlopen(req: urllib.request.Request, timeout: float = 30.0) -> _CodResp:
+        url = req.full_url
+        if "result.php" in url:
+            # Force http:// query failure to test fallback to https://
+            if url.startswith("http://"):
+                raise TimeoutError("http cod mirror timed out")
+            seen_queries.append(url)
+            if "notel1=C" in url:
+                body = (
+                    b"https://www.crystallography.net/cod/1000001.cif\n"
+                    b"https://www.crystallography.net/cod/4049999.cif\n"
+                )
+            else:
+                # Includes duplicate 1000001.cif + inorganic carbonate 2000002.cif
+                body = (
+                    b"https://www.crystallography.net/cod/1000001.cif\n"
+                    b"https://www.crystallography.net/cod/2000002.cif\n"
+                )
+            return _CodResp(body)
+
+        cif_attempts[url] = cif_attempts.get(url, 0) + 1
+        if "4049999.cif" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+        if "1000001.cif" in url and cif_attempts[url] == 1:
+            raise TimeoutError("transient timeout on first try")
+        if "1000001.cif" in url:
+            return _CodResp(hydride_cif.encode("utf-8"))
+        return _CodResp(carbonate_cif.encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_cod_urlopen)
+    monkeypatch.setenv("CHEMDB_COD_MAX_RECORDS", "10")
+
+    paths = fetch_crystal_source(cod, tmp_path / "cod_root", force=True)
+    assert len(paths) == 1
+    assert paths[0].name == "cod_inorganic.zip"
+    assert not list(cod.raw_dir(tmp_path / "cod_root").glob("*.part"))
+
+    # Confirm queries did NOT strip all H globally, and queried both C-free inorganics & C-without-H carbides/carbonates
+    assert len(seen_queries) >= 2
+    assert any("notel1=C" in q and "notel1=H" not in q for q in seen_queries)
+    assert any("el1=C" in q and "notel1=H" in q for q in seen_queries)
+
+    recs = {r.source_record_id: r for r in cod.iter_records(cod.raw_dir(tmp_path / "cod_root"))}
+    # Deduplicated 1000001 + 2000002, and skipped 4049999 cleanly!
+    assert set(recs) == {"1000001", "2000002"}
+    assert recs["1000001"].formula_raw == "Li B H4"
+    assert recs["2000002"].formula_raw == "Ca C O3"
+
 
